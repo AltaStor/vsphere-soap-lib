@@ -20,6 +20,7 @@
 #include "vsphere-soap/VSphereFolderPutImport.hpp"
 #include "vsphere-soap/VSphereImportSession.hpp"
 #include "vsphere-soap/VSpherePlacement.hpp"
+#include "vsphere-soap/VSphereSnapshots.hpp"
 #include "vsphere-soap/VSphereVmNetworkInfo.hpp"
 
 namespace VSphereSoap::Detail {
@@ -38,6 +39,15 @@ Error powerOffVm(ClientConnection& connection, const PublicVmLocator& vm);
 Error destroyVm(ClientConnection& connection, const PublicVmLocator& vm);
 Error checkDatastoreWriteAccess(ClientConnection& connection, const std::string& datastoreName,
                                 const std::string& resourcePoolMoref);
+
+// VSphereSnapshots.cpp
+Result<std::vector<VSphereSnapshotInfo>> listSnapshots(ClientConnection& connection, const PublicVmLocator& vm);
+Result<std::string> createSnapshot(ClientConnection& connection, const PublicVmLocator& vm,
+                                   const VSphereSnapshotSpec& spec);
+Result<VSphereSnapshotRemoval> removeSnapshot(ClientConnection& connection, const PublicVmLocator& vm,
+                                              const std::string& snapshotMoref);
+Result<std::vector<std::string>> findVmsByName(ClientConnection& connection, const std::string& name);
+Result<std::string> findVmMoref(ClientConnection& connection, const PublicVmLocator& vm);
 
 // VSpherePlacement.cpp
 Result<VSpherePlacement> resolvePlacement(ClientConnection& connection, const VSpherePlacementSpec& spec);

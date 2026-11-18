@@ -65,6 +65,31 @@ Error VSphereClient::checkDatastoreWriteAccess(const std::string& datastoreName,
     return Detail::checkDatastoreWriteAccess(m_impl->m_connection, datastoreName, resourcePoolMoref);
 }
 
+Result<std::string> VSphereClient::findVmMoref(const VmLocator& vm)
+{
+    return Detail::findVmMoref(m_impl->m_connection, vm);
+}
+
+Result<std::vector<std::string>> VSphereClient::findVmsByName(const std::string& name)
+{
+    return Detail::findVmsByName(m_impl->m_connection, name);
+}
+
+Result<std::vector<VSphereSnapshotInfo>> VSphereClient::listSnapshots(const VmLocator& vm)
+{
+    return Detail::listSnapshots(m_impl->m_connection, vm);
+}
+
+Result<std::string> VSphereClient::createSnapshot(const VmLocator& vm, const VSphereSnapshotSpec& spec)
+{
+    return Detail::createSnapshot(m_impl->m_connection, vm, spec);
+}
+
+Result<VSphereSnapshotRemoval> VSphereClient::removeSnapshot(const VmLocator& vm, const std::string& snapshotMoref)
+{
+    return Detail::removeSnapshot(m_impl->m_connection, vm, snapshotMoref);
+}
+
 Result<VSpherePlacement> VSphereClient::resolvePlacement(const VSpherePlacementSpec& spec)
 {
     return Detail::resolvePlacement(m_impl->m_connection, spec);

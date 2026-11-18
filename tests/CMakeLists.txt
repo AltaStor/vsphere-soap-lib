@@ -41,6 +41,7 @@ add_executable(vsphere_soap_tests
     test_vsphere_disk_provisioning.cpp
     test_log.cpp
     test_placement.cpp
+    test_snapshot_tree.cpp
     test_vsphere_client.cpp
     test_soap_disk_params.cpp
 )

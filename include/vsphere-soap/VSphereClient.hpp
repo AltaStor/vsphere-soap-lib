@@ -25,6 +25,7 @@
 #include "vsphere-soap/VSphereFolderPutImport.hpp"
 #include "vsphere-soap/VSphereImportSession.hpp"
 #include "vsphere-soap/VSpherePlacement.hpp"
+#include "vsphere-soap/VSphereSnapshots.hpp"
 #include "vsphere-soap/VSphereVmNetworkInfo.hpp"
 #include "vsphere-soap/VmwareSoapDisk.hpp" // ConnectParams/VmLocator/DiskSelector
 
@@ -72,6 +73,21 @@ public:
     Error destroyVm(const VmLocator& vm);
     /// See the free function of the same name in VSphereVmNetworkInfo.hpp.
     Error checkDatastoreWriteAccess(const std::string& datastoreName, const std::string& resourcePoolMoref);
+
+    /// The moref of the VM `vm` names (e.g. resolving a uuid); `ErrorCode::InvalidArgument` when none does.
+    Result<std::string> findVmMoref(const VmLocator& vm);
+    /// The morefs of every VM named `name` (names are not unique on vCenter): one ContainerView read.
+    Result<std::vector<std::string>> findVmsByName(const std::string& name);
+
+    /// The VM's snapshots, parents before children (see VSphereSnapshots.hpp); empty when it has none.
+    Result<std::vector<VSphereSnapshotInfo>> listSnapshots(const VmLocator& vm);
+    /// `CreateSnapshot_Task` (never with memory), waited for; returns the new snapshot's moref.
+    /// Fails with `ErrorCode::IoError` when the task fails, e.g. a quiesce that VMware Tools could not do.
+    Result<std::string> createSnapshot(const VmLocator& vm, const VSphereSnapshotSpec& spec);
+    /// `RemoveSnapshot_Task(removeChildren=false, consolidate=true)`, waited for; then, when
+    /// `runtime.consolidationNeeded` is set, `ConsolidateVMDisks_Task`, waited for.
+    /// Only removes `snapshotMoref`: checking that it is the caller's own snapshot is the caller's job.
+    Result<VSphereSnapshotRemoval> removeSnapshot(const VmLocator& vm, const std::string& snapshotMoref);
 
     /// See the free function of the same name in VSpherePlacement.hpp.
     Result<VSpherePlacement> resolvePlacement(const VSpherePlacementSpec& spec);
