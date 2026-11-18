@@ -20,6 +20,7 @@
 #include "vsphere-soap/VSphereFolderPutImport.hpp"
 #include "vsphere-soap/VSphereImportSession.hpp"
 #include "vsphere-soap/VSpherePlacement.hpp"
+#include "vsphere-soap/VSphereChangeTracking.hpp"
 #include "vsphere-soap/VSphereSnapshots.hpp"
 #include "vsphere-soap/VSphereVmNetworkInfo.hpp"
 
@@ -48,6 +49,15 @@ Result<VSphereSnapshotRemoval> removeSnapshot(ClientConnection& connection, cons
                                               const std::string& snapshotMoref);
 Result<std::vector<std::string>> findVmsByName(ClientConnection& connection, const std::string& name);
 Result<std::string> findVmMoref(ClientConnection& connection, const PublicVmLocator& vm);
+Result<VSphereCbtVm> describeChangeTracking(ClientConnection& connection, const PublicVmLocator& vm);
+Result<std::vector<VSphereCbtDisk>> describeSnapshotChangeTracking(ClientConnection& connection,
+                                                                   const PublicVmLocator& vm,
+                                                                   const std::string& snapshotMoref);
+Error enableChangeTracking(ClientConnection& connection, const PublicVmLocator& vm);
+Result<std::vector<DiskExtent>> queryChangedDiskAreas(ClientConnection& connection, const PublicVmLocator& vm,
+                                                      const std::string& snapshotMoref,
+                                                      const std::string& deviceKey, const std::string& changeId,
+                                                      std::uint64_t capacityBytes);
 
 // VSpherePlacement.cpp
 Result<VSpherePlacement> resolvePlacement(ClientConnection& connection, const VSpherePlacementSpec& spec);

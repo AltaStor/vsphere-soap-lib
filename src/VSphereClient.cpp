@@ -90,6 +90,31 @@ Result<VSphereSnapshotRemoval> VSphereClient::removeSnapshot(const VmLocator& vm
     return Detail::removeSnapshot(m_impl->m_connection, vm, snapshotMoref);
 }
 
+Result<VSphereCbtVm> VSphereClient::describeChangeTracking(const VmLocator& vm)
+{
+    return Detail::describeChangeTracking(m_impl->m_connection, vm);
+}
+
+Result<std::vector<VSphereCbtDisk>> VSphereClient::describeSnapshotChangeTracking(const VmLocator& vm,
+                                                                                  const std::string& snapshotMoref)
+{
+    return Detail::describeSnapshotChangeTracking(m_impl->m_connection, vm, snapshotMoref);
+}
+
+Error VSphereClient::enableChangeTracking(const VmLocator& vm)
+{
+    return Detail::enableChangeTracking(m_impl->m_connection, vm);
+}
+
+Result<std::vector<DiskExtent>> VSphereClient::queryChangedDiskAreas(const VmLocator& vm,
+                                                                     const std::string& snapshotMoref,
+                                                                     const std::string& deviceKey,
+                                                                     const std::string& changeId,
+                                                                     std::uint64_t capacityBytes)
+{
+    return Detail::queryChangedDiskAreas(m_impl->m_connection, vm, snapshotMoref, deviceKey, changeId, capacityBytes);
+}
+
 Result<VSpherePlacement> VSphereClient::resolvePlacement(const VSpherePlacementSpec& spec)
 {
     return Detail::resolvePlacement(m_impl->m_connection, spec);

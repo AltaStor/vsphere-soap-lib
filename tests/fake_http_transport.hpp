@@ -52,6 +52,9 @@ public:
         m_byTarget[target].push_back(std::move(response));
     }
 
+    /// Drops every response queued for `operation`, so its next request fails like a lost connection.
+    void forgetOperation(const std::string& operation) { m_byOperation.erase(operation); }
+
     struct RecordedRequest {
         Vim::HttpMethod method;
         std::string target;

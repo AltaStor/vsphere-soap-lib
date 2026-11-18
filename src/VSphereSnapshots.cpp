@@ -17,6 +17,8 @@
 #include "TaskWait.hpp"
 #include "VmLookup.hpp"
 #include "vsphere-soap/Error.hpp"
+#include "vsphere-soap/VSphereChangeTracking.hpp"
+#include "vsphere-soap/vim/CbtQuery.hpp"
 #include "vsphere-soap/vim/SoapClient.hpp"
 #include "vsphere-soap/vim/VimInventory.hpp"
 
@@ -253,6 +255,150 @@ Result<std::vector<std::string>> findVmsByName(ClientConnection& connection, con
         }
     }
     return morefs;
+}
+
+namespace {
+
+const char* powerStateName(Vim::VimPowerState state)
+{
+    switch (state) {
+        case Vim::VimPowerState::PoweredOn: return "poweredOn";
+        case Vim::VimPowerState::PoweredOff: return "poweredOff";
+        case Vim::VimPowerState::Suspended: return "suspended";
+        case Vim::VimPowerState::Unknown: break;
+    }
+    return "unknown";
+}
+
+/// `disk` as change tracking sees it; `vm` gives the hardware version its eligibility depends on.
+VSphereCbtDisk toCbtDisk(Vim::VimSession& session, const Vim::VimVmInfo& vm, const Vim::VimDiskInfo& disk)
+{
+    VSphereCbtDisk out;
+    out.key = disk.key;
+    out.capacityBytes = disk.capacityBytes;
+    out.fileName = disk.rawFileName;
+    out.backingType = disk.backingType;
+    out.diskMode = disk.diskMode;
+    out.changeId = disk.changeId.value_or("");
+    out.hasDeltas = !disk.parents.empty();
+    // Whether CBT could cover the disk once it is on: checkEligible() with the VM's switch taken as on.
+    Vim::VimVmInfo enabled = vm;
+    enabled.changeTrackingEnabled = true;
+    if (const Error eligible = Vim::CbtQuery(session).checkEligible(enabled, disk); !eligible.ok()) {
+        out.cbtUnsupportedReason = eligible.message();
+    }
+    return out;
+}
+
+} // namespace
+
+Result<VSphereCbtVm> describeChangeTracking(ClientConnection& connection, const PublicVmLocator& vm)
+{
+    auto opened = openVm(connection, vm);
+    if (!opened) {
+        return std::move(opened).error();
+    }
+    Vim::VimSession& session = *opened.value().session;
+    auto info = Vim::VimInventory(session).describeVm(opened.value().vm);
+    if (!info) {
+        return std::move(info).error();
+    }
+    pugi::xml_document storage;
+    auto values =
+        vmProperties(session, opened.value().vm, {"guest.toolsRunningStatus", "runtime.consolidationNeeded"}, storage);
+    if (!values) {
+        return std::move(values).error();
+    }
+
+    VSphereCbtVm out;
+    out.moref = opened.value().vm.value;
+    out.name = info.value().name;
+    out.configUuid = info.value().configUuid;
+    out.powerState = powerStateName(info.value().powerState);
+    out.hwVersion = info.value().hwVersion;
+    out.changeTrackingEnabled = info.value().changeTrackingEnabled;
+    out.toolsRunningStatus = values.value()[0].text().as_string();
+    out.consolidationNeeded = values.value()[1].text().as_bool();
+    for (const Vim::VimDiskInfo& disk : info.value().disks) {
+        out.disks.push_back(toCbtDisk(session, info.value(), disk));
+    }
+    return out;
+}
+
+Result<std::vector<VSphereCbtDisk>> describeSnapshotChangeTracking(ClientConnection& connection,
+                                                                   const PublicVmLocator& vm,
+                                                                   const std::string& snapshotMoref)
+{
+    if (snapshotMoref.empty()) {
+        return Error(ErrorCode::InvalidArgument, "no snapshot moref to describe");
+    }
+    auto opened = openVm(connection, vm);
+    if (!opened) {
+        return std::move(opened).error();
+    }
+    Vim::VimSession& session = *opened.value().session;
+    Vim::VimInventory inventory(session);
+    auto info = inventory.describeVm(opened.value().vm);
+    if (!info) {
+        return std::move(info).error();
+    }
+    auto disks = inventory.describeSnapshotDisks(Vim::MoRef{"VirtualMachineSnapshot", snapshotMoref});
+    if (!disks) {
+        return std::move(disks).error();
+    }
+    std::vector<VSphereCbtDisk> out;
+    for (const Vim::VimDiskInfo& disk : disks.value()) {
+        out.push_back(toCbtDisk(session, info.value(), disk));
+    }
+    return out;
+}
+
+Error enableChangeTracking(ClientConnection& connection, const PublicVmLocator& vm)
+{
+    auto opened = openVm(connection, vm);
+    if (!opened) {
+        return std::move(opened).error();
+    }
+    logger()->info("enabling changed block tracking on VM {}", opened.value().vm.value);
+    pugi::xml_document request = Vim::makeVimRequest("ReconfigVM_Task", opened.value().vm);
+    request.document_element().append_child("spec").append_child("changeTrackingEnabled").text() = "true";
+    if (auto done = runTask(*opened.value().session, request, "ReconfigVM_Task"); !done) {
+        return Error(done.error().code(), "enabling changed block tracking failed: " + done.error().message());
+    }
+    return {};
+}
+
+Result<std::vector<DiskExtent>> queryChangedDiskAreas(ClientConnection& connection, const PublicVmLocator& vm,
+                                                      const std::string& snapshotMoref,
+                                                      const std::string& deviceKey, const std::string& changeId,
+                                                      std::uint64_t capacityBytes)
+{
+    if (deviceKey.empty() || changeId.empty()) {
+        return Error(ErrorCode::InvalidArgument, "a changed-area query needs a disk key and a change id");
+    }
+    auto opened = openVm(connection, vm);
+    if (!opened) {
+        return std::move(opened).error();
+    }
+    Vim::MoRef snapshot;
+    if (!snapshotMoref.empty()) {
+        snapshot = Vim::MoRef{"VirtualMachineSnapshot", snapshotMoref};
+    }
+    auto areas = Vim::CbtQuery(*opened.value().session)
+                     .queryChangedExtents(opened.value().vm, snapshot, deviceKey, changeId, capacityBytes);
+    if (!areas) {
+        // SoapClient reports a fault as IoError with this prefix; the caller must tell "vSphere refused
+        // this change id" (reseed) from "could not ask" (retry), so the fault gets its own code.
+        if (areas.error().message().rfind("vSphere SOAP fault", 0) == 0) {
+            return Error(ErrorCode::InvalidArgument, "QueryChangedDiskAreas refused: " + areas.error().message());
+        }
+        return std::move(areas).error();
+    }
+    std::vector<DiskExtent> out;
+    for (const Vim::Extent& extent : Vim::mergeExtents(std::move(areas).value())) {
+        out.push_back(DiskExtent{extent.start, extent.length});
+    }
+    return out;
 }
 
 } // namespace VSphereSoap::Detail

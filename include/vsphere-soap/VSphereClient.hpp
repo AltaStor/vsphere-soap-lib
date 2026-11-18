@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "vsphere-soap/Result.hpp"
+#include "vsphere-soap/VSphereChangeTracking.hpp"
 #include "vsphere-soap/VSphereDiskImport.hpp"
 #include "vsphere-soap/VSphereFolderPutImport.hpp"
 #include "vsphere-soap/VSphereImportSession.hpp"
@@ -88,6 +89,27 @@ public:
     /// `runtime.consolidationNeeded` is set, `ConsolidateVMDisks_Task`, waited for.
     /// Only removes `snapshotMoref`: checking that it is the caller's own snapshot is the caller's job.
     Result<VSphereSnapshotRemoval> removeSnapshot(const VmLocator& vm, const std::string& snapshotMoref);
+
+    /// The VM's change tracking state (see VSphereChangeTracking.hpp): CBT on or off, power state, tools,
+    /// consolidation, and per disk its current change id and whether CBT can cover it.
+    Result<VSphereCbtVm> describeChangeTracking(const VmLocator& vm);
+    /// The VM's disks as snapshot `snapshotMoref` holds them, with the change id each had then: the
+    /// baseline the next incremental read is taken against. `ErrorCode::InvalidArgument` when the snapshot
+    /// does not exist.
+    Result<std::vector<VSphereCbtDisk>> describeSnapshotChangeTracking(const VmLocator& vm,
+                                                                       const std::string& snapshotMoref);
+    /// `ReconfigVM_Task(changeTrackingEnabled=true)`, waited for. It takes effect at the VM's next stun
+    /// (a snapshot create, a power cycle); until then the disks report no change id.
+    Error enableChangeTracking(const VmLocator& vm);
+    /// `QueryChangedDiskAreas` since `changeId`, looped over the whole disk, merged and sorted.
+    /// `snapshotMoref` is the state the changes are taken at; empty asks about the VM's current state,
+    /// which vSphere answers only for a powered-off VM.
+    /// Fails with `ErrorCode::InvalidArgument` when vSphere refuses the query with a fault (an unknown
+    /// or reset change id, a removed snapshot, a running VM without a snapshot), and with
+    /// `ErrorCode::IoError` when it could not be asked.
+    Result<std::vector<DiskExtent>> queryChangedDiskAreas(const VmLocator& vm, const std::string& snapshotMoref,
+                                                          const std::string& deviceKey, const std::string& changeId,
+                                                          std::uint64_t capacityBytes);
 
     /// See the free function of the same name in VSpherePlacement.hpp.
     Result<VSpherePlacement> resolvePlacement(const VSpherePlacementSpec& spec);
