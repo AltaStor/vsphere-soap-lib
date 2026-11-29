@@ -128,6 +128,12 @@ public:
     ///
     Error writeGrain(const VmdkGrain& grain);
 
+    /// `writeGrain` for each of `grains`, in order, with all of their compression done first on several
+    /// threads at once: deflate is what limits a compressed upload on one core (about 40 MiB/s), and the
+    /// output is byte-for-byte what the same `writeGrain` calls would emit. Stops at the first failure.
+    ///
+    Error writeGrains(std::span<const VmdkGrain> grains);
+
     /// Emits the grain table(s), grain directory, footer (a corrected copy of the header with the real
     /// `gdOffset`/`overHead` now known), and the final EOS marker.
     /// After this returns (success or failure), no further calls are valid.

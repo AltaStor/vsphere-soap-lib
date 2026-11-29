@@ -364,5 +364,52 @@ TEST(StreamOptimizedVmdkEncoderTest, EverythingSectorAligned)
     EXPECT_EQ(sink.m_buffer.size() % kSector, 0u) << "every write to the sink must land on a sector boundary";
 }
 
+TEST(StreamOptimizedVmdkEncoderTest, WriteGrainsCompressesInParallelToTheSameBytesAsWriteGrain)
+{
+    constexpr std::uint64_t kGrains = 300; // more than any thread count, with gaps below
+    std::vector<std::vector<std::byte>> datas;
+    std::vector<VmdkGrain> grains;
+    for (std::uint64_t i = 0; i < kGrains; ++i) {
+        datas.push_back(pattern(kGrainBytes, static_cast<std::byte>(i * 7)));
+        datas.back()[i % kGrainBytes] = std::byte{0xAB}; // not just a shifted pattern
+    }
+    for (std::uint64_t i = 0; i < kGrains; ++i) {
+        grains.push_back(VmdkGrain{(2 * i + (i % 3 == 0 ? 1 : 0)) * kGrainBytes, datas[i]});
+    }
+    const std::uint64_t capacity = 2 * kGrains * kGrainBytes + kGrainBytes;
+
+    CollectingSink one;
+    auto a = std::move(StreamOptimizedVmdkEncoder::create(one.asSink(), capacity, "desc",
+                                                          kGrainSectors, /*compressGrains=*/true))
+                 .value();
+    for (const auto& g : grains) {
+        ASSERT_TRUE(a.writeGrain(g).ok());
+    }
+    ASSERT_TRUE(a.finish().ok());
+
+    CollectingSink batched;
+    auto b = std::move(StreamOptimizedVmdkEncoder::create(batched.asSink(), capacity, "desc",
+                                                          kGrainSectors, /*compressGrains=*/true))
+                 .value();
+    ASSERT_TRUE(b.writeGrains(std::span<const VmdkGrain>(grains).first(100)).ok());
+    ASSERT_TRUE(b.writeGrains(std::span<const VmdkGrain>(grains).subspan(100)).ok());
+    ASSERT_TRUE(b.finish().ok());
+
+    EXPECT_EQ(one.m_buffer, batched.m_buffer);
+}
+
+TEST(StreamOptimizedVmdkEncoderTest, WriteGrainsStillRejectsOutOfOrderGrains)
+{
+    CollectingSink sink;
+    auto encoder = std::move(StreamOptimizedVmdkEncoder::create(sink.asSink(), 4 * kGrainBytes, "desc",
+                                                                kGrainSectors, /*compressGrains=*/true))
+                       .value();
+    const auto data = pattern(kGrainBytes, std::byte{1});
+    const std::vector<VmdkGrain> grains{{2 * kGrainBytes, data}, {kGrainBytes, data}};
+    auto result = encoder.writeGrains(grains);
+    ASSERT_FALSE(result.ok());
+    EXPECT_EQ(result.code(), ErrorCode::InvalidArgument);
+}
+
 } // namespace
 } // namespace VSphereSoap::Detail

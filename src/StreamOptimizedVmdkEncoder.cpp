@@ -6,9 +6,12 @@
 #include "StreamOptimizedVmdkEncoder.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <optional>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -203,6 +206,58 @@ public:
         std::memcpy(buf.data(), &header, sizeof(header));
         return writePadded(std::move(buf));
     }
+
+    // writeGrain()'s preconditions, against the grains written so far.
+    Error checkGrain(const VmdkGrain& grain) const
+    {
+        if (m_finished) {
+            return Error(ErrorCode::InvalidArgument, "StreamOptimizedVmdkEncoder::writeGrain called after finish()");
+        }
+        if (grain.offset % m_grainSizeBytes != 0) {
+            return Error(ErrorCode::InvalidArgument, "StreamOptimizedVmdkEncoder::writeGrain: offset " +
+                                                           std::to_string(grain.offset) + " is not grain-aligned");
+        }
+        if (grain.data.size() != m_grainSizeBytes) {
+            return Error(ErrorCode::InvalidArgument,
+                         "StreamOptimizedVmdkEncoder::writeGrain: data size " + std::to_string(grain.data.size()) +
+                             " != grain size " + std::to_string(m_grainSizeBytes));
+        }
+        if (grain.offset >= m_capacityBytes) {
+            return Error(ErrorCode::InvalidArgument, "StreamOptimizedVmdkEncoder::writeGrain: offset " +
+                                                           std::to_string(grain.offset) + " is past capacity");
+        }
+        if (m_lastGrainOffset && grain.offset <= *m_lastGrainOffset) {
+            return Error(ErrorCode::InvalidArgument,
+                         "StreamOptimizedVmdkEncoder::writeGrain: offset " + std::to_string(grain.offset) +
+                             " is not strictly greater than the previous grain's offset (" +
+                             std::to_string(*m_lastGrainOffset) + ") -- grains must be written in ascending order");
+        }
+        return {};
+    }
+
+    // A grain marker (LBA + the size of `emitted`) followed by `emitted`, the grain's bytes as stored:
+    // deflated when this encoder compresses, the grain's data verbatim otherwise.
+    Error emitGrain(const VmdkGrain& grain, std::span<const std::byte> emitted)
+    {
+        const std::uint64_t lba = grain.offset / StreamOptimizedVmdkEncoder::kSectorSizeBytes;
+        const std::uint64_t markerSector = m_cursorSectors;
+
+        MarkerHeaderOnDisk markerHeader;
+        markerHeader.val = lba;
+        markerHeader.size = static_cast<std::uint32_t>(emitted.size());
+
+        std::vector<std::byte> buf(sizeof(markerHeader) + emitted.size());
+        std::memcpy(buf.data(), &markerHeader, sizeof(markerHeader));
+        std::copy(emitted.begin(), emitted.end(), buf.begin() + sizeof(markerHeader));
+        if (auto result = writePadded(std::move(buf)); !result.ok()) {
+            return result;
+        }
+
+        const std::uint64_t grainIndex = grain.offset / m_grainSizeBytes;
+        m_grainIndexToMarkerSector.emplace_back(grainIndex, markerSector);
+        m_lastGrainOffset = grain.offset;
+        return {};
+    }
 };
 
 Result<StreamOptimizedVmdkEncoder> StreamOptimizedVmdkEncoder::create(VmdkByteSink sink, std::uint64_t capacityBytes,
@@ -259,60 +314,67 @@ StreamOptimizedVmdkEncoder::~StreamOptimizedVmdkEncoder() = default;
 
 Error StreamOptimizedVmdkEncoder::writeGrain(const VmdkGrain& grain)
 {
-    if (m_impl->m_finished) {
-        return Error(ErrorCode::InvalidArgument, "StreamOptimizedVmdkEncoder::writeGrain called after finish()");
-    }
-    if (grain.offset % m_impl->m_grainSizeBytes != 0) {
-        return Error(ErrorCode::InvalidArgument, "StreamOptimizedVmdkEncoder::writeGrain: offset " +
-                                                       std::to_string(grain.offset) + " is not grain-aligned");
-    }
-    if (grain.data.size() != m_impl->m_grainSizeBytes) {
-        return Error(ErrorCode::InvalidArgument,
-                     "StreamOptimizedVmdkEncoder::writeGrain: data size " + std::to_string(grain.data.size()) +
-                         " != grain size " + std::to_string(m_impl->m_grainSizeBytes));
-    }
-    if (grain.offset >= m_impl->m_capacityBytes) {
-        return Error(ErrorCode::InvalidArgument, "StreamOptimizedVmdkEncoder::writeGrain: offset " +
-                                                       std::to_string(grain.offset) + " is past capacity");
-    }
-    if (m_impl->m_lastGrainOffset && grain.offset <= *m_impl->m_lastGrainOffset) {
-        return Error(ErrorCode::InvalidArgument,
-                     "StreamOptimizedVmdkEncoder::writeGrain: offset " + std::to_string(grain.offset) +
-                         " is not strictly greater than the previous grain's offset (" +
-                         std::to_string(*m_impl->m_lastGrainOffset) + ") -- grains must be written in ascending order");
-    }
-
-    // Either path ends up with `emitted` pointing at the bytes that follow the marker header on disk:
-    // compressed if this encoder was asked for it, `grain.data` verbatim otherwise (see
-    // StreamOptimizedVmdkEncoder ::create's doc comment on why uncompressed is the default right now).
-    std::vector<std::byte> compressedStorage;
-    std::span<const std::byte> emitted = grain.data;
-    if (m_impl->m_compressGrains) {
-        auto compressed = deflateGrain(grain.data);
-        if (!compressed) {
-            return std::move(compressed).error();
-        }
-        compressedStorage = std::move(compressed).value();
-        emitted = compressedStorage;
-    }
-
-    const std::uint64_t lba = grain.offset / StreamOptimizedVmdkEncoder::kSectorSizeBytes;
-    const std::uint64_t markerSector = m_impl->m_cursorSectors;
-
-    MarkerHeaderOnDisk markerHeader;
-    markerHeader.val = lba;
-    markerHeader.size = static_cast<std::uint32_t>(emitted.size());
-
-    std::vector<std::byte> buf(sizeof(markerHeader) + emitted.size());
-    std::memcpy(buf.data(), &markerHeader, sizeof(markerHeader));
-    std::memcpy(buf.data() + sizeof(markerHeader), emitted.data(), emitted.size());
-    if (auto result = m_impl->writePadded(std::move(buf)); !result.ok()) {
+    if (auto result = m_impl->checkGrain(grain); !result.ok()) {
         return result;
     }
+    // Compressed if this encoder was asked for it, `grain.data` verbatim otherwise (see
+    // StreamOptimizedVmdkEncoder::create's doc comment on why uncompressed is the default right now).
+    if (!m_impl->m_compressGrains) {
+        return m_impl->emitGrain(grain, grain.data);
+    }
+    auto compressed = deflateGrain(grain.data);
+    if (!compressed) {
+        return std::move(compressed).error();
+    }
+    return m_impl->emitGrain(grain, compressed.value());
+}
 
-    const std::uint64_t grainIndex = grain.offset / m_impl->m_grainSizeBytes;
-    m_impl->m_grainIndexToMarkerSector.emplace_back(grainIndex, markerSector);
-    m_impl->m_lastGrainOffset = grain.offset;
+Error StreamOptimizedVmdkEncoder::writeGrains(std::span<const VmdkGrain> grains)
+{
+    if (!m_impl->m_compressGrains || grains.size() < 2) {
+        for (const VmdkGrain& grain : grains) {
+            if (auto result = writeGrain(grain); !result.ok()) {
+                return result;
+            }
+        }
+        return {};
+    }
+    // Deflate every grain first, each thread taking the next one not yet taken, then emit them in order.
+    std::vector<std::optional<Result<std::vector<std::byte>>>> compressed(grains.size());
+    std::atomic<std::size_t> next{0};
+    auto work = [&]() {
+        for (std::size_t i = next++; i < grains.size(); i = next++) {
+            compressed[i].emplace(deflateGrain(grains[i].data));
+        }
+    };
+    // Up to 8 threads, or ALTA_VMDK_DEFLATE_THREADS (1 = serial, for comparisons).
+    std::size_t limit = 8;
+    if (const char* env = std::getenv("ALTA_VMDK_DEFLATE_THREADS"); env != nullptr && std::atoi(env) > 0) {
+        limit = static_cast<std::size_t>(std::atoi(env));
+    }
+    const std::size_t threads =
+        std::min<std::size_t>({grains.size(), std::max(1u, std::thread::hardware_concurrency()), limit});
+    std::vector<std::thread> pool;
+    pool.reserve(threads - 1);
+    for (std::size_t t = 1; t < threads; ++t) {
+        pool.emplace_back(work);
+    }
+    work();
+    for (auto& t : pool) {
+        t.join();
+    }
+    for (std::size_t i = 0; i < grains.size(); ++i) {
+        if (auto result = m_impl->checkGrain(grains[i]); !result.ok()) {
+            return result;
+        }
+        Result<std::vector<std::byte>>& c = *compressed[i];
+        if (!c) {
+            return std::move(c).error();
+        }
+        if (auto result = m_impl->emitGrain(grains[i], c.value()); !result.ok()) {
+            return result;
+        }
+    }
     return {};
 }
 

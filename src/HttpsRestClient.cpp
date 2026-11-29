@@ -179,7 +179,7 @@ Error runWithTimeout(asio::io_context& ioc, Stream& stream, std::chrono::seconds
         if (!timerEc && !opDone) {
             timedOut = true;
             beast::error_code closeEc;
-            beast::get_lowest_layer(stream).socket().close(closeEc);
+            beast::get_lowest_layer(stream).close(closeEc);
         }
     });
 
@@ -206,7 +206,10 @@ Error runWithTimeout(asio::io_context& ioc, Stream& stream, std::chrono::seconds
 struct HttpsRestClient::Connection {
     asio::io_context ioc;
     asio::ssl::context sslCtx;
-    beast::ssl_stream<beast::tcp_stream> stream;
+    // Over a plain socket, not beast::tcp_stream: timeouts come from runWithTimeout(), and tcp_stream's own
+    // per-operation timer machinery capped one connection's async I/O at ~45 MiB/s on Windows (a plain
+    // socket moves the same TLS stream at 250+ MiB/s).
+    beast::ssl_stream<tcp::socket> stream;
 
     explicit Connection(bool verifyChain) : sslCtx(makeSslContext(verifyChain)), stream(ioc, sslCtx) {}
 };
@@ -251,9 +254,10 @@ Result<std::unique_ptr<HttpsRestClient::Connection>> HttpsRestClient::connect() 
         httpLogger()->trace("resolved {}:{} to {} endpoint(s)", m_host, m_port, std::distance(endpoints.begin(), endpoints.end()));
 
         if (auto result = runWithTimeout(conn->ioc, conn->stream, kConnectTimeout, "TCP connect", [&](auto handler) {
-                beast::get_lowest_layer(conn->stream)
-                    .async_connect(endpoints, [handler = std::move(handler)](
-                                                   const beast::error_code& ec, const tcp::endpoint&) { handler(ec); });
+                asio::async_connect(beast::get_lowest_layer(conn->stream), endpoints,
+                                    [handler = std::move(handler)](const beast::error_code& ec, const tcp::endpoint&) {
+                                        handler(ec);
+                                    });
             });
             !result.ok()) {
             httpLogger()->warn("TCP connect to {}:{} failed: {}", m_host, m_port, result.toString());

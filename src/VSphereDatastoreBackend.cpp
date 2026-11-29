@@ -113,6 +113,24 @@ public:
     // for why this logic lives there instead of inline here.
     // Touched only from the writeAt()/flush() caller's thread, no locking needed.
     std::optional<GrainAssembler> m_grainAssembler;
+    // Grains the assembler completed during the current consume()/finish(), handed to the encoder
+    // together by flushGrains() so their compression runs in parallel (writeGrains).
+    std::vector<std::pair<std::uint64_t, std::vector<std::byte>>> m_pendingGrains;
+
+    Error flushGrains()
+    {
+        if (m_pendingGrains.empty()) {
+            return {};
+        }
+        std::vector<VmdkGrain> grains;
+        grains.reserve(m_pendingGrains.size());
+        for (const auto& [offset, data] : m_pendingGrains) {
+            grains.push_back(VmdkGrain{offset, data});
+        }
+        Error result = m_encoder->writeGrains(grains);
+        m_pendingGrains.clear();
+        return result;
+    }
 
     std::vector<std::byte> m_httpChunkBuffer; // encoder sink output, batched before queueing
 
@@ -320,7 +338,9 @@ Result<std::unique_ptr<VSphereDatastoreBackend>> VSphereDatastoreBackend::open(V
                 std::all_of(grainData.begin(), grainData.end(), [](std::byte b) { return b == std::byte{0}; })) {
                 return {};
             }
-            return rawImplForGrains->m_encoder->writeGrain(VmdkGrain{grainOffset, grainData});
+            rawImplForGrains->m_pendingGrains.emplace_back(
+                grainOffset, std::vector<std::byte>(grainData.begin(), grainData.end()));
+            return {};
         },
         params.compressGrains ? std::nullopt : std::optional<std::uint64_t>(params.virtualSizeBytes));
 
@@ -394,6 +414,10 @@ Result<std::uint64_t> VSphereDatastoreBackend::writeAt(std::uint64_t offset, std
                                                        std::to_string(m_impl->m_virtualSizeBytes));
     }
     if (auto result = m_impl->m_grainAssembler->consume(offset, in); !result.ok()) {
+        m_impl->m_pendingGrains.clear();
+        return result;
+    }
+    if (auto result = m_impl->flushGrains(); !result.ok()) {
         return result;
     }
     return in.size();
@@ -429,6 +453,10 @@ Error VSphereDatastoreBackend::keepAliveIfIdle(std::uint64_t knownFinalUpTo)
     m_impl->m_forceZeroGrain = true;
     Error consumed = m_impl->m_grainAssembler->consume(start, zeroGrain);
     m_impl->m_forceZeroGrain = false;
+    if (consumed.ok()) {
+        consumed = m_impl->flushGrains();
+    }
+    m_impl->m_pendingGrains.clear();
     if (!consumed.ok()) {
         return consumed;
     }
@@ -446,6 +474,10 @@ Error VSphereDatastoreBackend::flush()
     m_impl->m_flushed = true;
 
     Error pendingResult = m_impl->m_grainAssembler->finish();
+    if (pendingResult.ok()) {
+        pendingResult = m_impl->flushGrains();
+    }
+    m_impl->m_pendingGrains.clear();
     Error finishResult = m_impl->m_encoder->finish();
     Error tailResult =
         m_impl->m_httpChunkBuffer.empty() ? Error{} : m_impl->pushChunk(std::move(m_impl->m_httpChunkBuffer));
