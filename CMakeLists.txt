@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright © 2026 Norvitex OÜ
+# Copyright © 2026 Norvitex OÜ (AltaStor.com)
 #
 # vsphere-soap-lib: export and import of virtual disk images from/to vSphere over the vSphere Web Services
 # (SOAP) API and plain HTTPS, with no VMware SDK.
@@ -248,6 +248,8 @@ if(VSPHERE_SOAP_INSTALL)
         else()
             install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} PATTERN disk EXCLUDE)
         endif()
+        # A path of its own, since from a tool the default DOCDIR is named after the tool's project
+        install(FILES LICENSE NOTICE DESTINATION ${CMAKE_INSTALL_DATAROOTDIR}/doc/vsphere-soap-lib)
         install(EXPORT VSphereSoapTargets
             NAMESPACE VSphereSoap::
             DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/VSphereSoap
