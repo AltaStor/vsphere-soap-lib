@@ -31,6 +31,7 @@ add_executable(vsphere_soap_tests
     test_vmdk_encoder.cpp
     test_vmdk_decoder.cpp
     test_export_stream.cpp
+    test_range_read_ahead.cpp
     test_grain_assembler.cpp
     test_disk_attach.cpp
     test_disk_attach_units.cpp

@@ -100,7 +100,9 @@ struct DiskSelector {
 
 /// Read-only disk of a VM, read one of two ways:
 /// - Directly: ranged HTTPS GETs of the disk's flat file, for a powered-off VM whose disk has no snapshot deltas.
-///   Reads may come in any order.
+///   Reads may come in any order. From the first read on, several connections (sharing the session) fetch
+///   windows ahead of the reader, so a forward reader rarely waits for the network; with CBT, windows with
+///   nothing allocated are not fetched at all.
 /// - Exported: the disk of a snapshot through its export lease, for a running VM, a disk with deltas, or
 ///   a `snapshotMoref`.
 ///   vSphere streams the disk whole, so reads must come in ascending order.

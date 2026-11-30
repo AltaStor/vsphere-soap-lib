@@ -8,13 +8,16 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <thread>
 #include <utility>
 
 #include "vsphere-soap/vim/CbtQuery.hpp"
 #include "DatastorePath.hpp"
 #include "ExportStreamReader.hpp"
+#include "RangeReadAhead.hpp"
 #include "vsphere-soap/vim/HttpTransportAdapter.hpp"
 #include "SnapshotScope.hpp"
 #include "vsphere-soap/vim/SoapClient.hpp"
@@ -73,7 +76,7 @@ DiskSelector DiskSelector::byDatastorePath(std::string path)
 namespace {
 
 constexpr std::uint64_t kSectorSizeBytes = 512;
-constexpr int kMaxIoAttempts = 5;
+constexpr int kMaxRangeAttempts = 8; // a data read: see getRange()
 
 bool headerNameEquals(const std::string& name, std::string_view target)
 {
@@ -183,6 +186,82 @@ Result<std::pair<std::string, std::string>> resolveGetTarget(Vim::IHttpTransport
     return std::make_pair(path, query);
 }
 
+/// One ranged GET of exactly `out.size()` bytes at `offset` of the flat file at `target`. Connection failures and
+/// 5xx answers (vCenter's datastore proxy sends an empty 500 when the host behind it is overloaded) are reported to
+/// `busy` and retried with an exponential backoff, about 24 s in all; the Range header makes the request
+/// idempotent. A short body or any other status fails at once.
+Result<std::uint64_t> getRange(Vim::IHttpTransport& transport, const std::string& target, const std::string& cookie,
+                               std::uint64_t offset, std::span<std::byte> out,
+                               const Detail::RangeReadAhead::ServerBusy& busy)
+{
+    const std::uint64_t want = out.size();
+    const std::uint64_t endInclusive = offset + want - 1;
+    std::vector<HttpHeader> headers{{"Range", "bytes=" + std::to_string(offset) + "-" + std::to_string(endInclusive)}};
+    if (!cookie.empty()) {
+        headers.push_back({"Cookie", cookie});
+    }
+    // 0.25, 0.5, 1, 2, 4, 8, 8 s between the attempts.
+    auto backoff = [](int attempt) {
+        return std::chrono::milliseconds(std::min(8000, 250 << std::min(attempt - 1, 5)));
+    };
+
+    for (int attempt = 1; attempt <= kMaxRangeAttempts; ++attempt) {
+        auto responseResult = transport.request(HttpMethod::Get, target, headers);
+        if (!responseResult) {
+            logger()->debug("readAt offset={} len={} attempt {}/{} failed: {}", offset, want, attempt,
+                             kMaxRangeAttempts, responseResult.error().toString());
+            if (attempt == kMaxRangeAttempts) {
+                return std::move(responseResult).error();
+            }
+            busy();
+            std::this_thread::sleep_for(backoff(attempt));
+            continue;
+        }
+
+        const auto& response = responseResult.value();
+        if (response.status == 206) {
+            if (response.body.size() != want) {
+                return Error(ErrorCode::IoError, "datastore GET " + target + " returned " +
+                                                      std::to_string(response.body.size()) + " bytes, expected " +
+                                                      std::to_string(want));
+            }
+            std::memcpy(out.data(), response.body.data(), want);
+            return want;
+        }
+        if (response.status >= 500 && response.status < 600 && attempt < kMaxRangeAttempts) {
+            logger()->debug("readAt offset={} len={} attempt {}/{} got HTTP {} ({}), retrying", offset, want, attempt,
+                             kMaxRangeAttempts, response.status, response.body.substr(0, 300));
+            busy();
+            std::this_thread::sleep_for(backoff(attempt));
+            continue;
+        }
+        logger()->warn("readAt offset={} len={} failed: HTTP {}", offset, want, response.status);
+        return Error(ErrorCode::IoError,
+                     "datastore GET " + target + " failed: HTTP " + std::to_string(response.status));
+    }
+    return Error(ErrorCode::IoError, "datastore GET " + target + " failed after " +
+                                          std::to_string(kMaxRangeAttempts) + " attempts");
+}
+
+/// An integer tuning knob from the environment, or `fallback` when it is unset, empty or out of range.
+long envInt(const char* name, long lo, long hi, long fallback)
+{
+    const char* v = std::getenv(name);
+    if (v == nullptr || *v == '\0') {
+        return fallback;
+    }
+    char* end = nullptr;
+    const long n = std::strtol(v, &end, 10);
+    return *end == '\0' && n >= lo && n <= hi ? n : fallback;
+}
+
+// Direct reads: 8 MiB ranged GETs on up to 8 connections (starting at 4, adapting to the server's load), up to
+// 16 windows (128 MiB) ahead of the reader.
+// ALTA_VSPHERE_READ_CONNECTIONS / _WINDOW_MIB / _AHEAD override them (tuning only).
+constexpr long kReadConnections = 8;
+constexpr long kReadWindowMib = 8;
+constexpr long kReadWindowsAhead = 16;
+
 } // namespace
 
 class VmwareSoapDisk::Impl {
@@ -208,6 +287,87 @@ public:
     bool m_cbtActive = false;
     std::string m_cbtUnavailableReason;
     std::uint64_t m_bytesReadLogged = 0; // watermark for the throttled progress log in readAt()
+
+    // Direct reads go through m_readAhead, made on the first read: its workers each open their own connection
+    // to `m_params.host` and send the session cookie. Last, so it stops before anything it reads from goes.
+    ConnectParams m_params;
+    std::chrono::steady_clock::time_point m_firstReadAt;
+    std::unique_ptr<Detail::RangeReadAhead> m_readAhead;
+    // Before the read-ahead starts: one connection for small reads, and where the last one ended.
+    std::unique_ptr<Vim::IHttpTransport> m_smallReadTransport;
+    std::uint64_t m_smallReadEnd = 0;
+    bool m_smallReadDone = false;
+
+    static std::uint64_t readWindowBytes()
+    {
+        return static_cast<std::uint64_t>(envInt("ALTA_VSPHERE_READ_WINDOW_MIB", 1, 64, kReadWindowMib)) << 20;
+    }
+
+    /// Whether a read of `length` bytes at `offset` is better made on its own than by starting the read-ahead:
+    /// a read smaller than one window that does not go on from the one before, as a single sample read is.
+    /// Starting the read-ahead there would fetch windows that may never be used.
+    bool readOnItsOwn(std::uint64_t offset, std::uint64_t length) const
+    {
+        return length < readWindowBytes() && !(m_smallReadDone && offset == m_smallReadEnd);
+    }
+
+    Result<std::uint64_t> smallRead(std::uint64_t offset, std::span<std::byte> out)
+    {
+        if (!m_smallReadTransport) {
+            m_smallReadTransport = std::make_unique<Vim::HttpTransportAdapter>(
+                m_params.host, m_params.port, m_params.verifyTlsCertificate, m_params.pinnedThumbprint);
+        }
+        const std::uint64_t want = std::min<std::uint64_t>(out.size(), m_virtualSizeBytes - offset);
+        auto read = getRange(*m_smallReadTransport, m_getPath + "?" + m_getQuery, m_soap.sessionCookie(), offset,
+                             out.first(static_cast<std::size_t>(want)), [] {});
+        if (read) {
+            m_smallReadEnd = offset + read.value();
+            m_smallReadDone = true;
+        }
+        return read;
+    }
+
+    /// True when CBT shows nothing allocated in `[offset, offset + length)`.
+    bool unallocated(std::uint64_t offset, std::uint64_t length) const
+    {
+        if (!m_cbtActive) {
+            return false;
+        }
+        if (length == 0) {
+            return true;
+        }
+        const std::uint64_t rangeEnd = offset + length;
+        const auto it = std::lower_bound(m_allocatedExtents.begin(), m_allocatedExtents.end(), offset,
+                                         [](const Vim::Extent& extent, std::uint64_t value) {
+                                             return extent.start + extent.length <= value;
+                                         });
+        return it == m_allocatedExtents.end() || it->start >= rangeEnd;
+    }
+
+    void startReadAhead()
+    {
+        const std::string target = m_getPath + "?" + m_getQuery;
+        const std::string cookie = m_soap.sessionCookie();
+        const int connections = static_cast<int>(envInt("ALTA_VSPHERE_READ_CONNECTIONS", 1, 32, kReadConnections));
+        Detail::RangeReadAhead::Options options;
+        options.windowBytes = readWindowBytes();
+        options.windowsAhead = static_cast<int>(envInt("ALTA_VSPHERE_READ_AHEAD", 0, 64, kReadWindowsAhead));
+        std::vector<Detail::RangeReadAhead::Fetch> fetchers;
+        for (int i = 0; i < connections; ++i) {
+            std::shared_ptr<Vim::IHttpTransport> transport = std::make_shared<Vim::HttpTransportAdapter>(
+                m_params.host, m_params.port, m_params.verifyTlsCertificate, m_params.pinnedThumbprint);
+            fetchers.push_back([transport, target, cookie](std::uint64_t offset, std::span<std::byte> out,
+                                                           const Detail::RangeReadAhead::ServerBusy& busy) {
+                return getRange(*transport, target, cookie, offset, out, busy);
+            });
+        }
+        logger()->debug("reading disk '{}' with {} connection(s), {} MiB windows, {} ahead", m_disk.key, connections,
+                        options.windowBytes >> 20, options.windowsAhead);
+        m_firstReadAt = std::chrono::steady_clock::now();
+        m_readAhead = std::make_unique<Detail::RangeReadAhead>(
+            m_virtualSizeBytes, options, std::move(fetchers),
+            [this](std::uint64_t offset, std::uint64_t length) { return unallocated(offset, length); });
+    }
 };
 
 namespace {
@@ -278,6 +438,8 @@ Result<std::unique_ptr<VmwareSoapDisk>> VmwareSoapDisk::open(const ConnectParams
         std::make_unique<Vim::HttpTransportAdapter>(params.host, params.port, params.verifyTlsCertificate,
                                                           params.pinnedThumbprint),
         params.host);
+    impl->m_params = params;
+    impl->m_params.password.clear(); // the workers need the session cookie, not the password
 
     auto sessionResult = Vim::VimSession::open(impl->m_soap, params.username, params.password);
     if (!sessionResult) {
@@ -463,7 +625,27 @@ Result<std::unique_ptr<VmwareSoapDisk>> VmwareSoapDisk::open(const ConnectParams
 
 VmwareSoapDisk::VmwareSoapDisk(std::unique_ptr<Impl> impl) noexcept : m_impl(std::move(impl)) {}
 
-VmwareSoapDisk::~VmwareSoapDisk() = default;
+VmwareSoapDisk::~VmwareSoapDisk()
+{
+    if (m_impl && m_impl->m_readAhead) {
+        const auto stats = m_impl->m_readAhead->stats();
+        m_impl->m_readAhead.reset(); // stop the workers before anything they use goes
+        if (stats.fetchedBytes != 0 || stats.zeroBytes != 0) {
+            using Secs = std::chrono::duration<double>;
+            const double total =
+                std::chrono::duration_cast<Secs>(std::chrono::steady_clock::now() - m_impl->m_firstReadAt).count();
+            const double mib = static_cast<double>(stats.fetchedBytes) / (1024.0 * 1024.0);
+            // A long wait means the datastore limited the copy; a short one, that the writer did.
+            logger()->info("read {:.0f} MiB of disk '{}' from the datastore in {:.1f} s ({:.0f} MiB/s), {:.0f} MiB "
+                           "more unallocated and not read; the conversion waited {:.1f} s for it; {} busy answer(s) "
+                           "from the server, connections at once went down to {} and ended at {}",
+                           mib, m_impl->m_disk.key, total, total > 0 ? mib / total : 0.0,
+                           static_cast<double>(stats.zeroBytes) / (1024.0 * 1024.0),
+                           std::chrono::duration_cast<Secs>(stats.waited).count(), stats.busyAnswers,
+                           stats.minConcurrency, stats.concurrency);
+        }
+    }
+}
 
 Result<std::uint64_t> VmwareSoapDisk::readAt(std::uint64_t offset, std::span<std::byte> out)
 {
@@ -473,57 +655,20 @@ Result<std::uint64_t> VmwareSoapDisk::readAt(std::uint64_t offset, std::span<std
     if (out.empty() || offset >= m_impl->m_virtualSizeBytes) {
         return std::uint64_t{0};
     }
-    const std::uint64_t want = std::min<std::uint64_t>(m_impl->m_virtualSizeBytes - offset, out.size());
-    const std::uint64_t endInclusive = offset + want - 1;
-
-    const std::string target = m_impl->m_getPath + "?" + m_impl->m_getQuery;
-    std::vector<HttpHeader> headers{{"Range", "bytes=" + std::to_string(offset) + "-" + std::to_string(endInclusive)}};
-    if (!m_impl->m_soap.sessionCookie().empty()) {
-        headers.push_back({"Cookie", m_impl->m_soap.sessionCookie()});
+    if (!m_impl->m_readAhead) {
+        if (m_impl->readOnItsOwn(offset, out.size())) {
+            return m_impl->smallRead(offset, out);
+        }
+        m_impl->m_smallReadTransport.reset();
+        m_impl->startReadAhead();
     }
-
-    for (int attempt = 1; attempt <= kMaxIoAttempts; ++attempt) {
-        auto responseResult = m_impl->m_transport->request(HttpMethod::Get, target, headers);
-        if (!responseResult) {
-            // Transient connection failure: the Range header makes this request idempotent, so retrying
-            // with the exact same range is safe.
-            logger()->debug("readAt offset={} len={} attempt {}/{} failed: {}", offset, want, attempt,
-                             kMaxIoAttempts, responseResult.error().toString());
-            if (attempt == kMaxIoAttempts) {
-                return std::move(responseResult).error();
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(200 * attempt));
-            continue;
-        }
-
-        const auto& response = responseResult.value();
-        if (response.status == 206) {
-            if (response.body.size() != want) {
-                return Error(ErrorCode::IoError, "datastore GET " + target + " returned " +
-                                                      std::to_string(response.body.size()) + " bytes, expected " +
-                                                      std::to_string(want));
-            }
-            std::memcpy(out.data(), response.body.data(), want);
-            if (offset - m_impl->m_bytesReadLogged >= kReadProgressLogIntervalBytes || m_impl->m_bytesReadLogged == 0) {
-                logger()->debug("readAt progress: offset={} of {} bytes ({:.1f}%)", offset,
-                                 m_impl->m_virtualSizeBytes,
-                                 100.0 * static_cast<double>(offset) / static_cast<double>(m_impl->m_virtualSizeBytes));
-                m_impl->m_bytesReadLogged = offset;
-            }
-            return want;
-        }
-        if (response.status >= 500 && response.status < 600 && attempt < kMaxIoAttempts) {
-            logger()->debug("readAt offset={} len={} attempt {}/{} got HTTP {}, retrying", offset, want, attempt,
-                             kMaxIoAttempts, response.status);
-            std::this_thread::sleep_for(std::chrono::milliseconds(200 * attempt));
-            continue;
-        }
-        logger()->warn("readAt offset={} len={} failed: HTTP {}", offset, want, response.status);
-        return Error(ErrorCode::IoError,
-                     "datastore GET " + target + " failed: HTTP " + std::to_string(response.status));
+    auto read = m_impl->m_readAhead->readAt(offset, out);
+    if (read && (offset - m_impl->m_bytesReadLogged >= kReadProgressLogIntervalBytes || m_impl->m_bytesReadLogged == 0)) {
+        logger()->debug("readAt progress: offset={} of {} bytes ({:.1f}%)", offset, m_impl->m_virtualSizeBytes,
+                         100.0 * static_cast<double>(offset) / static_cast<double>(m_impl->m_virtualSizeBytes));
+        m_impl->m_bytesReadLogged = offset;
     }
-    return Error(ErrorCode::IoError, "datastore GET " + target + " failed after " +
-                                          std::to_string(kMaxIoAttempts) + " attempts");
+    return read;
 }
 
 Result<std::uint64_t> VmwareSoapDisk::writeAt(std::uint64_t /*offset*/, std::span<const std::byte> /*in*/)
@@ -538,24 +683,9 @@ Error VmwareSoapDisk::flush() { return {}; }
 
 Result<bool> VmwareSoapDisk::isZero(std::uint64_t offset, std::uint64_t length)
 {
-    if (!m_impl->m_cbtActive) {
-        // Without CBT only a network read could tell, and the caller reads this range anyway once it gets
-        // false, so the range is not read twice.
-        return false;
-    }
-    if (length == 0) {
-        return true;
-    }
-
-    const std::uint64_t rangeEnd = offset + length;
-    const auto it = std::lower_bound(m_impl->m_allocatedExtents.begin(), m_impl->m_allocatedExtents.end(), offset,
-                                      [](const Vim::Extent& extent, std::uint64_t value) {
-                                          return extent.start + extent.length <= value;
-                                      });
-    if (it != m_impl->m_allocatedExtents.end() && it->start < rangeEnd) {
-        return false; // overlaps an allocated extent: not provably zero.
-    }
-    return true;
+    // Without CBT only a network read could tell, and the caller reads this range anyway once it gets false,
+    // so the range is not read twice.
+    return m_impl->unallocated(offset, length);
 }
 
 const std::vector<DiskExtent>& VmwareSoapDisk::dataExtents() const noexcept { return m_impl->m_dataExtents; }

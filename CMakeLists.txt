@@ -136,6 +136,7 @@ add_library(vsphere-soap STATIC
     src/ExportStreamReader.cpp
     src/HttpNfcLeaseSession.cpp
     src/GrainAssembler.cpp
+    src/RangeReadAhead.cpp
     src/VmwareSoapDisk.cpp
     src/VSphereVmNetworkInfo.cpp
     src/VSphereDatastoreBackend.cpp
