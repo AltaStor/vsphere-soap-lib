@@ -9,6 +9,9 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <system_error>
 
 #include <boost/asio/connect.hpp>
 #include <boost/asio/io_context.hpp>
@@ -23,6 +26,8 @@
 #include <boost/beast/ssl.hpp>
 #include <boost/optional.hpp>
 
+#include <openssl/err.h>
+#include <openssl/ssl.h>
 #include <openssl/x509.h>
 
 #include "SoapLog.hpp"
@@ -121,17 +126,65 @@ std::string sha1Fingerprint(X509* cert)
     return out;
 }
 
+#ifdef __linux__
+// CA bundles of the Linux distributions, in the order they are tried.
+// A bundled OpenSSL only looks in the certificate folder of the machine it was built on, which other distros lack.
+constexpr const char* kDistroCaBundles[] = {
+    "/etc/ssl/certs/ca-certificates.crt",                // Debian, Ubuntu
+    "/etc/pki/tls/certs/ca-bundle.crt",                  // RHEL, Fedora
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", // RHEL, Fedora without the legacy link above
+    "/etc/ssl/ca-bundle.pem",                            // SUSE
+};
+#endif
+
+// Loads the CAs that server certificates are verified against.
+// SSL_CERT_FILE and SSL_CERT_DIR replace every other location when set, as they do in OpenSSL itself.
+// Otherwise the first distro CA bundle found is used, and OpenSSL's compiled-in folder is the last resort.
+void loadTrustedCertificates(asio::ssl::context& ctx)
+{
+    SSL_CTX* native = ctx.native_handle();
+    const char* envFile = std::getenv("SSL_CERT_FILE");
+    const char* envDir = std::getenv("SSL_CERT_DIR");
+    const bool hasEnvFile = envFile != nullptr && envFile[0] != '\0';
+    const bool hasEnvDir = envDir != nullptr && envDir[0] != '\0';
+    if (hasEnvFile || hasEnvDir) {
+        if (hasEnvFile && SSL_CTX_load_verify_locations(native, envFile, nullptr) != 1) {
+            httpLogger()->warn("cannot load trusted certificates from SSL_CERT_FILE={}", envFile);
+        }
+        if (hasEnvDir && SSL_CTX_load_verify_locations(native, nullptr, envDir) != 1) {
+            httpLogger()->warn("cannot use trusted certificate folder SSL_CERT_DIR={}", envDir);
+        }
+        ERR_clear_error();
+        return;
+    }
+#ifdef __linux__
+    for (const char* bundle : kDistroCaBundles) {
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(bundle, ec)) {
+            continue;
+        }
+        if (SSL_CTX_load_verify_locations(native, bundle, nullptr) == 1) {
+            httpLogger()->debug("trusted certificates from {}", bundle);
+            return;
+        }
+        httpLogger()->warn("cannot load trusted certificates from {}", bundle);
+        ERR_clear_error();
+    }
+#endif
+    // Right for a system OpenSSL, and on Windows until the system certificate store is read.
+    ctx.set_default_verify_paths();
+}
+
 asio::ssl::context makeSslContext(bool verifyChain)
 {
     // Built and fully configured before any ssl::stream references it: an ssl::stream's underlying SSL*
-    // is created from the context's state at stream-construction time, so
-    // verify_mode/default_verify_paths set *after* a stream already exists would silently not apply to
-    // it.
+    // is created from the context's state at stream-construction time, so verify_mode and trusted
+    // certificates set *after* a stream already exists would silently not apply to it.
     //
     asio::ssl::context ctx(asio::ssl::context::tlsv12_client);
     ctx.set_verify_mode(verifyChain ? asio::ssl::verify_peer : asio::ssl::verify_none);
     if (verifyChain) {
-        ctx.set_default_verify_paths();
+        loadTrustedCertificates(ctx);
     }
     return ctx;
 }
