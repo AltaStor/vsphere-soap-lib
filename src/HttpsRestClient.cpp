@@ -29,6 +29,7 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
+#include <openssl/x509v3.h>
 
 #include "SoapLog.hpp"
 
@@ -175,6 +176,25 @@ void loadTrustedCertificates(asio::ssl::context& ctx)
     ctx.set_default_verify_paths();
 }
 
+// Makes certificate verification also require that the certificate names `host`, as an IP address or a DNS name.
+// A wildcard counts only as a whole leftmost label, such as "*.lab.local".
+bool expectHostName(SSL* ssl, const std::string& host)
+{
+    X509_VERIFY_PARAM* param = SSL_get0_param(ssl);
+    X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+    if (X509_VERIFY_PARAM_set1_ip_asc(param, host.c_str()) == 1) {
+        return true;
+    }
+    return X509_VERIFY_PARAM_set1_host(param, host.c_str(), host.size()) == 1;
+}
+
+// Why OpenSSL did not accept the server's certificate, e.g. "hostname mismatch"; empty when it did.
+std::string certificateProblem(const SSL* ssl)
+{
+    const long result = SSL_get_verify_result(ssl);
+    return result == X509_V_OK ? std::string() : X509_verify_cert_error_string(result);
+}
+
 asio::ssl::context makeSslContext(bool verifyChain)
 {
     // Built and fully configured before any ssl::stream references it: an ssl::stream's underlying SSL*
@@ -296,6 +316,10 @@ Result<std::unique_ptr<HttpsRestClient::Connection>> HttpsRestClient::connect() 
             httpLogger()->warn("failed to set TLS SNI hostname for {}", m_host);
             return makeIoError(m_host, 0, "failed to set TLS SNI hostname");
         }
+        if (verifyChain && !expectHostName(conn->stream.native_handle(), m_host)) {
+            httpLogger()->warn("failed to set the expected TLS host name for {}", m_host);
+            return makeIoError(m_host, 0, "failed to set the expected TLS host name");
+        }
 
         tcp::resolver resolver(conn->ioc);
         boost::system::error_code resolveEc;
@@ -321,8 +345,13 @@ Result<std::unique_ptr<HttpsRestClient::Connection>> HttpsRestClient::connect() 
                 conn->stream.async_handshake(asio::ssl::stream_base::client, std::move(handler));
             });
             !result.ok()) {
-            httpLogger()->warn("TLS handshake with {}:{} failed: {}", m_host, m_port, result.toString());
-            return makeIoError(m_host, 0, "TLS handshake: " + result.toString());
+            std::string reason = result.toString();
+            if (const std::string problem = certificateProblem(conn->stream.native_handle());
+                verifyChain && !problem.empty()) {
+                reason += ": " + problem;
+            }
+            httpLogger()->warn("TLS handshake with {}:{} failed: {}", m_host, m_port, reason);
+            return makeIoError(m_host, 0, "TLS handshake: " + reason);
         }
 
         if (!m_pinnedThumbprint.empty()) {
