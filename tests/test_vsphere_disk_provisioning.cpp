@@ -1,6 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
-// Copyright © 2026 Norvitex OÜ (AltaStor.com)
-//
 // Unit tests for vSphere disk provisioning requests
 
 // Envelope-level unit tests for the two SOAP request shapes that actually control a vSphere-attached

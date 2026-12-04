@@ -1,6 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
-// Copyright © 2026 Norvitex OÜ (AltaStor.com)
-//
 // Unit tests for vSphere CBT changed-extent queries
 
 #include <gtest/gtest.h>

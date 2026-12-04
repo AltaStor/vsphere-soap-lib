@@ -1,6 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
-// Copyright © 2026 Norvitex OÜ (AltaStor.com)
-//
 // HTTPS transport adapter over the REST client
 
 #pragma once

@@ -1,6 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
-// Copyright © 2026 Norvitex OÜ (AltaStor.com)
-//
 // Parallel read-ahead of a disk read through ranged requests
 
 #pragma once
@@ -78,7 +75,7 @@ public:
         int concurrency = 0;    ///< fetches allowed at once now
         int minConcurrency = 0; ///< the lowest it went
     };
-    [[nodiscard]] Stats stats();
+    Stats stats();
 
 private:
     struct Window {

@@ -1,6 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
-// Copyright © 2026 Norvitex OÜ (AltaStor.com)
-//
 // vSphere changed block tracking (CBT) query
 
 #include "vsphere-soap/vim/CbtQuery.hpp"

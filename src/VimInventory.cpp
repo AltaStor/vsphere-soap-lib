@@ -1,6 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
-// Copyright © 2026 Norvitex OÜ (AltaStor.com)
-//
 // vSphere VM lookup and property retrieval
 
 #include "vsphere-soap/vim/VimInventory.hpp"

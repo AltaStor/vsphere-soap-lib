@@ -1,6 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
-// Copyright © 2026 Norvitex OÜ (AltaStor.com)
-//
 // IDisk adapter over classes with the core disk method set
 
 #include <gtest/gtest.h>

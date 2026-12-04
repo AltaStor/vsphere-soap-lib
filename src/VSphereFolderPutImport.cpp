@@ -1,6 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
-// Copyright © 2026 Norvitex OÜ (AltaStor.com)
-//
 // vSphere folder-put import control plane
 
 #include "vsphere-soap/VSphereFolderPutImport.hpp"

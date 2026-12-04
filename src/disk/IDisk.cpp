@@ -1,6 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
-// Copyright © 2026 Norvitex OÜ (AltaStor.com)
-//
 // Default IDisk helpers (zero-range detection)
 
 #include "vsphere-soap/disk/IDisk.hpp"

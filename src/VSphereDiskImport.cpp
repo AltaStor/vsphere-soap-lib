@@ -1,6 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
-// Copyright © 2026 Norvitex OÜ (AltaStor.com)
-//
 // Public wrapper for attaching uploaded disks to vSphere VMs
 
 #include "vsphere-soap/VSphereDiskImport.hpp"

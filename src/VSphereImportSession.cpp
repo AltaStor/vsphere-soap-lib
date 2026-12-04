@@ -1,6 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
-// Copyright © 2026 Norvitex OÜ (AltaStor.com)
-//
 // Public wrapper for HttpNfcLease-based vSphere VM import
 
 #include "vsphere-soap/VSphereImportSession.hpp"

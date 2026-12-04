@@ -1,6 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
-// Copyright © 2026 Norvitex OÜ (AltaStor.com)
-//
 // vSphere Web Services SOAP client
 
 #include "vsphere-soap/vim/SoapClient.hpp"

@@ -1,6 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# Copyright © 2026 Norvitex OÜ (AltaStor.com)
-#
 # vsphere-disk: export a VM disk to a raw image or import a raw image as a new VM, through the public API only.
 
 add_executable(vsphere-disk vsphere-disk.cpp)

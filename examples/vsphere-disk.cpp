@@ -1,6 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
-// Copyright © 2026 Norvitex OÜ (AltaStor.com)
-//
 // Example tool: export a VM disk to a raw image, or import a raw image as a new VM
 
 // The whole flow a consumer of this library needs, in one file:
@@ -61,12 +58,12 @@ void usage()
 struct Args {
     std::map<std::string, std::string> values;
 
-    [[nodiscard]] std::string get(const std::string& name) const
+    std::string get(const std::string& name) const
     {
         const auto it = values.find(name);
         return it == values.end() ? std::string() : it->second;
     }
-    [[nodiscard]] bool has(const std::string& name) const { return values.count(name) != 0; }
+    bool has(const std::string& name) const { return values.count(name) != 0; }
 };
 
 bool parseArgs(int argc, char** argv, Args& args)

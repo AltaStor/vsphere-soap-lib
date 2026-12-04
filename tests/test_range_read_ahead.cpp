@@ -1,6 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
-// Copyright © 2026 Norvitex OÜ (AltaStor.com)
-//
 // Unit tests for the parallel read-ahead behind VmwareSoapDisk's direct reads
 
 #include <gtest/gtest.h>

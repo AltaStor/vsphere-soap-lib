@@ -1,6 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
-// Copyright © 2026 Norvitex OÜ (AltaStor.com)
-//
 // streamOptimized VMDK writer for qemu-img interop test
 
 // Helper for vmdk_encoder_qemu_img_interop.cmake: writes a compressed streamOptimized VMDK with

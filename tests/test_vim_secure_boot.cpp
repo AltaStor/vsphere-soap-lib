@@ -1,6 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
-// Copyright © 2026 Norvitex OÜ (AltaStor.com)
-//
 // Unit tests for reading a VM's Secure Boot setting
 
 // VimInventory::describeSecureBoot() reads config.bootOptions.efiSecureBootEnabled alone.

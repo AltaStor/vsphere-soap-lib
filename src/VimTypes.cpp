@@ -1,6 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
-// Copyright © 2026 Norvitex OÜ (AltaStor.com)
-//
 // Shared vSphere VIM API types and helpers
 
 #include "vsphere-soap/vim/VimTypes.hpp"

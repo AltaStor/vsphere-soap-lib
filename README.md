@@ -289,8 +289,7 @@ docs/design.md         how each path works and what live testing found
 ## Authors and license
 
 vsphere-soap-lib is developed by [AltaStor.com](https://altastor.com), copyright © 2026 Norvitex OÜ.
-It is licensed under the [Apache License, Version 2.0](LICENSE), marked in the source files with an
-`SPDX-License-Identifier: Apache-2.0` line.
+It is licensed under the [Apache License, Version 2.0](LICENSE).
 A redistribution keeps the attribution in [NOTICE](NOTICE), which `cmake --install` places next to LICENSE in
 `share/doc/vsphere-soap-lib`.
 

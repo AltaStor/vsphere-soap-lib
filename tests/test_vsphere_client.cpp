@@ -1,6 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
-// Copyright © 2026 Norvitex OÜ (AltaStor.com)
-//
 // VSphereClient session reuse, and the one-login-per-call free functions
 
 #include <gtest/gtest.h>

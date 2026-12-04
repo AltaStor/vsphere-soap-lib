@@ -1,6 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
-// Copyright © 2026 Norvitex OÜ (AltaStor.com)
-//
 // Unit tests for the vSphere SOAP client
 
 #include <gtest/gtest.h>

@@ -1,6 +1,3 @@
-// SPDX-License-Identifier: Apache-2.0
-// Copyright © 2026 Norvitex OÜ (AltaStor.com)
-//
 // RAII vSphere Web Services login session
 
 #include "vsphere-soap/vim/VimSession.hpp"
