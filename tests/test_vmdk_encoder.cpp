@@ -384,15 +384,18 @@ TEST(StreamOptimizedVmdkEncoderTest, WriteGrainsCompressesInParallelToTheSameByt
     }
     ASSERT_TRUE(a.finish().ok());
 
-    CollectingSink batched;
-    auto b = std::move(StreamOptimizedVmdkEncoder::create(batched.asSink(), capacity, "desc",
-                                                          kGrainSectors, /*compressGrains=*/true))
-                 .value();
-    ASSERT_TRUE(b.writeGrains(std::span<const VmdkGrain>(grains).first(100)).ok());
-    ASSERT_TRUE(b.writeGrains(std::span<const VmdkGrain>(grains).subspan(100)).ok());
-    ASSERT_TRUE(b.finish().ok());
+    // 0 is the default (up to 8, no more than the CPUs); 1 deflates one at a time; 16 is more than the default.
+    for (unsigned deflateThreads : {0u, 1u, 3u, 16u}) {
+        CollectingSink batched;
+        auto b = std::move(StreamOptimizedVmdkEncoder::create(batched.asSink(), capacity, "desc", kGrainSectors,
+                                                              /*compressGrains=*/true, deflateThreads))
+                     .value();
+        ASSERT_TRUE(b.writeGrains(std::span<const VmdkGrain>(grains).first(100)).ok());
+        ASSERT_TRUE(b.writeGrains(std::span<const VmdkGrain>(grains).subspan(100)).ok());
+        ASSERT_TRUE(b.finish().ok());
 
-    EXPECT_EQ(one.m_buffer, batched.m_buffer);
+        EXPECT_EQ(one.m_buffer, batched.m_buffer) << "deflateThreads " << deflateThreads;
+    }
 }
 
 TEST(StreamOptimizedVmdkEncoderTest, WriteGrainsStillRejectsOutOfOrderGrains)

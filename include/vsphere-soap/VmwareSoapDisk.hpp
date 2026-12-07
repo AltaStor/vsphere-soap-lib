@@ -61,6 +61,16 @@ struct ConnectParams {
 
     /// Quiesce the guest file systems through VMware Tools when `open()` snapshots a running VM.
     bool quiesce = false;
+
+    /// How a direct read (ranged GETs on the disk's datastore file) is fetched: on at most `readConnections`
+    /// connections at once (1-32; it starts at half of them and adapts to the server's HTTP 5xx answers),
+    /// `readWindowBytes` per request (a whole number of MiB, 1-64 MiB), with up to `readWindowsAhead` windows
+    /// (0-64) fetched ahead of the reader.
+    /// `open()` fails with `ErrorCode::InvalidArgument` when one is out of range.
+    ///
+    int readConnections = 8;
+    std::uint64_t readWindowBytes = std::uint64_t{8} << 20;
+    int readWindowsAhead = 16;
 };
 
 /// One byte range of a disk: `[offset, offset + length)`.

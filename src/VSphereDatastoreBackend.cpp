@@ -309,7 +309,7 @@ Result<std::unique_ptr<VSphereDatastoreBackend>> VSphereDatastoreBackend::open(V
     };
     auto encoderResult = StreamOptimizedVmdkEncoder::create(std::move(sink), params.virtualSizeBytes,
                                                                 params.vmdkDescriptor, params.grainSizeSectors,
-                                                                params.compressGrains);
+                                                                params.compressGrains, params.deflateThreads);
     if (!encoderResult) {
         return std::move(encoderResult).error();
     }

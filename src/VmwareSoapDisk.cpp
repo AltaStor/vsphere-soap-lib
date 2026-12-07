@@ -240,24 +240,22 @@ Result<std::uint64_t> getRange(Vim::IHttpTransport& transport, const std::string
                                           std::to_string(kMaxRangeAttempts) + " attempts");
 }
 
-/// An integer tuning knob from the environment, or `fallback` when it is unset, empty or out of range.
-long envInt(const char* name, long lo, long hi, long fallback)
+/// Why `params`' direct-read settings (ConnectParams::readConnections and the rest) cannot be used, or empty.
+std::string readSettingsProblem(const ConnectParams& params)
 {
-    const char* v = std::getenv(name);
-    if (v == nullptr || *v == '\0') {
-        return fallback;
+    constexpr std::uint64_t kMib = std::uint64_t{1} << 20;
+    if (params.readConnections < 1 || params.readConnections > 32) {
+        return "readConnections must be 1-32, not " + std::to_string(params.readConnections);
     }
-    char* end = nullptr;
-    const long n = std::strtol(v, &end, 10);
-    return *end == '\0' && n >= lo && n <= hi ? n : fallback;
+    if (params.readWindowBytes < kMib || params.readWindowBytes > 64 * kMib || params.readWindowBytes % kMib != 0) {
+        return "readWindowBytes must be a whole number of MiB, 1-64 MiB, not " +
+               std::to_string(params.readWindowBytes);
+    }
+    if (params.readWindowsAhead < 0 || params.readWindowsAhead > 64) {
+        return "readWindowsAhead must be 0-64, not " + std::to_string(params.readWindowsAhead);
+    }
+    return {};
 }
-
-// Direct reads: 8 MiB ranged GETs on up to 8 connections (starting at 4, adapting to the server's load), up to
-// 16 windows (128 MiB) ahead of the reader.
-// ALTA_VSPHERE_READ_CONNECTIONS / _WINDOW_MIB / _AHEAD override them (tuning only).
-constexpr long kReadConnections = 8;
-constexpr long kReadWindowMib = 8;
-constexpr long kReadWindowsAhead = 16;
 
 } // namespace
 
@@ -295,9 +293,9 @@ public:
     std::uint64_t m_smallReadEnd = 0;
     bool m_smallReadDone = false;
 
-    static std::uint64_t readWindowBytes()
+    std::uint64_t readWindowBytes() const
     {
-        return static_cast<std::uint64_t>(envInt("ALTA_VSPHERE_READ_WINDOW_MIB", 1, 64, kReadWindowMib)) << 20;
+        return m_params.readWindowBytes;
     }
 
     /// Whether a read of `length` bytes at `offset` is better made on its own than by starting the read-ahead:
@@ -345,10 +343,10 @@ public:
     {
         const std::string target = m_getPath + "?" + m_getQuery;
         const std::string cookie = m_soap.sessionCookie();
-        const int connections = static_cast<int>(envInt("ALTA_VSPHERE_READ_CONNECTIONS", 1, 32, kReadConnections));
+        const int connections = m_params.readConnections;
         Detail::RangeReadAhead::Options options;
         options.windowBytes = readWindowBytes();
-        options.windowsAhead = static_cast<int>(envInt("ALTA_VSPHERE_READ_AHEAD", 0, 64, kReadWindowsAhead));
+        options.windowsAhead = m_params.readWindowsAhead;
         std::vector<Detail::RangeReadAhead::Fetch> fetchers;
         for (int i = 0; i < connections; ++i) {
             std::shared_ptr<Vim::IHttpTransport> transport = std::make_shared<Vim::HttpTransportAdapter>(
@@ -416,6 +414,9 @@ Result<std::unique_ptr<VmwareSoapDisk>> VmwareSoapDisk::open(const ConnectParams
     }
     if (!params.cbtChangeId.empty() && !params.useCbt) {
         return Error(ErrorCode::InvalidArgument, "a CBT change id needs useCbt");
+    }
+    if (std::string problem = readSettingsProblem(params); !problem.empty()) {
+        return Error(ErrorCode::InvalidArgument, problem);
     }
     Vim::VmLocator internalLocator;
     if (vm.moref) {

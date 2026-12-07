@@ -39,6 +39,7 @@ add_executable(vsphere_soap_tests
     test_log.cpp
     test_placement.cpp
     test_vsphere_client.cpp
+    test_soap_disk_params.cpp
 )
 
 # White-box: the tests drive the library's internal classes through their private headers.
