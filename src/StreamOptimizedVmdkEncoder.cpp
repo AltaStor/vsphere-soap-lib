@@ -105,6 +105,7 @@ public:
     VmdkByteSink m_sink;
     std::uint64_t m_capacityBytes = 0;
     bool m_compressGrains = false;
+    unsigned m_deflateThreads = 0; // 0: up to 8, no more than the CPUs
     std::uint64_t m_grainSizeSectors = 0;
     std::uint64_t m_grainSizeBytes = 0;
     std::uint64_t m_totalGrains = 0;
@@ -260,7 +261,8 @@ public:
 Result<StreamOptimizedVmdkEncoder> StreamOptimizedVmdkEncoder::create(VmdkByteSink sink, std::uint64_t capacityBytes,
                                                                           std::string descriptor,
                                                                           std::uint64_t grainSizeSectors,
-                                                                          bool compressGrains)
+                                                                          bool compressGrains,
+                                                                          unsigned deflateThreads)
 {
     if (!sink) {
         return Error(ErrorCode::InvalidArgument, "StreamOptimizedVmdkEncoder::create: sink is required");
@@ -281,6 +283,7 @@ Result<StreamOptimizedVmdkEncoder> StreamOptimizedVmdkEncoder::create(VmdkByteSi
     impl->m_sink = std::move(sink);
     impl->m_capacityBytes = capacityBytes;
     impl->m_compressGrains = compressGrains;
+    impl->m_deflateThreads = deflateThreads;
     impl->m_grainSizeSectors = grainSizeSectors;
     impl->m_grainSizeBytes = grainSizeBytes;
     impl->m_totalGrains = capacityBytes / grainSizeBytes;
@@ -344,13 +347,11 @@ Error StreamOptimizedVmdkEncoder::writeGrains(std::span<const VmdkGrain> grains)
             compressed[i].emplace(deflateGrain(grains[i].data));
         }
     };
-    // Up to 8 threads, or ALTA_VMDK_DEFLATE_THREADS (1 = serial, for comparisons).
-    std::size_t limit = 8;
-    if (const char* env = std::getenv("ALTA_VMDK_DEFLATE_THREADS"); env != nullptr && std::atoi(env) > 0) {
-        limit = static_cast<std::size_t>(std::atoi(env));
-    }
-    const std::size_t threads =
-        std::min<std::size_t>({grains.size(), std::max(1u, std::thread::hardware_concurrency()), limit});
+    // The threads create() was given, or by default up to 8 and no more than the CPUs.
+    const std::size_t limit = m_impl->m_deflateThreads != 0
+                                  ? m_impl->m_deflateThreads
+                                  : std::min(8u, std::max(1u, std::thread::hardware_concurrency()));
+    const std::size_t threads = std::min<std::size_t>(grains.size(), limit);
     std::vector<std::thread> pool;
     pool.reserve(threads - 1);
     for (std::size_t t = 1; t < threads; ++t) {

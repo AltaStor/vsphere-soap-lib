@@ -104,11 +104,15 @@ public:
     /// Kept for tests and computeDenseStreamSizeBytes() only; never hand its output to a third-party
     /// tool.
     ///
+    /// `deflateThreads`: how many threads writeGrains() deflates on at once (1 = one at a time); 0 uses up
+    /// to 8, and no more than the computer's CPUs.
+    ///
     static Result<StreamOptimizedVmdkEncoder> create(VmdkByteSink sink, std::uint64_t capacityBytes,
                                                                        std::string descriptor,
                                                                        std::uint64_t grainSizeSectors =
                                                                            kDefaultGrainSizeSectors,
-                                                                       bool compressGrains = false);
+                                                                       bool compressGrains = false,
+                                                                       unsigned deflateThreads = 0);
 
     StreamOptimizedVmdkEncoder(StreamOptimizedVmdkEncoder&&) noexcept;
     StreamOptimizedVmdkEncoder& operator=(StreamOptimizedVmdkEncoder&&) noexcept;

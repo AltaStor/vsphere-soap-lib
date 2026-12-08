@@ -79,6 +79,11 @@ struct VSphereDatastoreBackendParams {
     ///
     bool compressGrains = false;
 
+    /// Threads deflating grains at once when `compressGrains` is set (1 = one at a time).
+    /// 0 uses up to 8, and no more than the computer's CPUs.
+    ///
+    unsigned deflateThreads = 0;
+
     /// Bounds each individual network operation (one chunk's write, or the final response read), NOT
     /// the overall transfer, which has no timeout of its own and simply takes as long as `writeAt()`
     /// calls keep arriving (see VSphereDatastoreBackend.cpp's class-level doc comment on why that's
