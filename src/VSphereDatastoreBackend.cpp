@@ -33,6 +33,7 @@ using Detail::VmdkGrain;
 namespace {
 
 using Detail::logger;
+using Detail::redactNfcUrl;
 
 // A batched HTTP chunk targets roughly this size before being handed to the upload thread: large enough
 // that a multi-GB transfer isn't thousands of tiny TCP writes (one per grain marker the encoder emits),
@@ -343,7 +344,7 @@ Result<std::unique_ptr<VSphereDatastoreBackend>> VSphereDatastoreBackend::open(V
 
     logger()->info(
         "opened datastore backend for {}:{}{} ({} bytes logical, {}, grain={} sectors, compress={})", url.host,
-        url.port, url.target, params.virtualSizeBytes,
+        url.port, redactNfcUrl(url.target), params.virtualSizeBytes,
         contentLength ? std::to_string(*contentLength) + " bytes on the wire" : std::string("chunked transfer"),
         params.grainSizeSectors, params.compressGrains);
 
@@ -502,11 +503,11 @@ Error VSphereDatastoreBackend::flush()
     }
     const HttpResponse& response = m_impl->m_uploadResult.value();
     if (response.status < 200 || response.status >= 300) {
-        return Error(ErrorCode::IoError, "VSphereDatastoreBackend::flush: datastore PUT to " + m_impl->m_putTarget +
+        return Error(ErrorCode::IoError, "VSphereDatastoreBackend::flush: datastore PUT to " + redactNfcUrl(m_impl->m_putTarget) +
                                               " failed: HTTP " + std::to_string(response.status) + ": " +
                                               response.body);
     }
-    logger()->info("datastore upload to {} completed: HTTP {}", m_impl->m_putTarget, response.status);
+    logger()->info("datastore upload to {} completed: HTTP {}", redactNfcUrl(m_impl->m_putTarget), response.status);
     return {};
 }
 

@@ -110,6 +110,7 @@ Result<std::vector<VSphereNetworkAdapterInfo>> listVmNetworkAdapters(ClientConne
         info.networkName = adapter.networkName;
         info.macAddress = adapter.macAddress;
         info.vlanId = adapter.vlanId;
+        info.vlanTrunk = adapter.vlanTrunk;
         info.connected = adapter.connected;
         info.startConnected = adapter.startConnected;
         out.push_back(std::move(info));

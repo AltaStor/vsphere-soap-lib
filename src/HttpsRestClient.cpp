@@ -33,6 +33,7 @@
 namespace VSphereSoap::Vim {
 
 using Detail::httpLogger;
+using Detail::redactNfcUrl;
 
 namespace {
 
@@ -380,7 +381,7 @@ Result<HttpResponse> HttpsRestClient::requestOnce(Connection& conn, HttpMethod m
                                                    const std::vector<HttpHeader>& headers, std::string body) const
 {
     const auto start = Clock::now();
-    httpLogger()->debug("-> {} {} ({} byte body)", methodName(method), target, body.size());
+    httpLogger()->debug("-> {} {} ({} byte body)", methodName(method), redactNfcUrl(target), body.size());
     try {
         auto req = std::make_shared<http::request<http::string_body>>(toBeastVerb(method), target, 11);
         req->set(http::field::host, m_host);
@@ -398,7 +399,7 @@ Result<HttpResponse> HttpsRestClient::requestOnce(Connection& conn, HttpMethod m
                                                           const beast::error_code& ec, std::size_t) { handler(ec); });
             });
             !result.ok()) {
-            httpLogger()->warn("HTTPS write to {}{} failed: {}", m_host, target, result.toString());
+            httpLogger()->warn("HTTPS write to {}{} failed: {}", m_host, redactNfcUrl(target), result.toString());
             return makeIoError(m_host, 0, "HTTPS write: " + result.toString());
         }
 
@@ -419,7 +420,7 @@ Result<HttpResponse> HttpsRestClient::requestOnce(Connection& conn, HttpMethod m
                                                                                   std::size_t) { handler(ec); });
             });
             !result.ok()) {
-            httpLogger()->warn("HTTPS read from {}{} failed: {}", m_host, target, result.toString());
+            httpLogger()->warn("HTTPS read from {}{} failed: {}", m_host, redactNfcUrl(target), result.toString());
             return makeIoError(m_host, 0, "HTTPS read: " + result.toString());
         }
 
@@ -434,11 +435,11 @@ Result<HttpResponse> HttpsRestClient::requestOnce(Connection& conn, HttpMethod m
         for (const auto& field : res) {
             response.headers.push_back({std::string(field.name_string()), std::string(field.value())});
         }
-        httpLogger()->debug("<- {} {} ({} bytes) in {:.1f}ms", response.status, target, response.body.size(),
+        httpLogger()->debug("<- {} {} ({} bytes) in {:.1f}ms", response.status, redactNfcUrl(target), response.body.size(),
                          elapsedMs(start));
         return response;
     } catch (const std::exception& e) {
-        httpLogger()->warn("HTTPS request {} {} failed: {}", methodName(method), target, e.what());
+        httpLogger()->warn("HTTPS request {} {} failed: {}", methodName(method), redactNfcUrl(target), e.what());
         return makeIoError(m_host, 0, std::string("HTTPS request failed: ") + e.what());
     }
 }
@@ -488,7 +489,7 @@ Result<HttpResponse> HttpsRestClient::requestOnceFile(Connection& conn, const st
             return Error(ErrorCode::IoError, "failed to open '" + localFilePath + "' for upload: " + fileEc.message());
         }
         const auto fileSize = fileBody.size();
-        httpLogger()->debug("-> PUT {} ({} byte file body from {})", target, fileSize, localFilePath);
+        httpLogger()->debug("-> PUT {} ({} byte file body from {})", redactNfcUrl(target), fileSize, localFilePath);
 
         auto req = std::make_shared<http::request<http::file_body>>(http::verb::put, target, 11, std::move(fileBody));
         req->set(http::field::host, m_host);
@@ -503,7 +504,7 @@ Result<HttpResponse> HttpsRestClient::requestOnceFile(Connection& conn, const st
                                                           const beast::error_code& ec, std::size_t) { handler(ec); });
             });
             !result.ok()) {
-            httpLogger()->warn("HTTPS file PUT write to {}{} failed: {}", m_host, target, result.toString());
+            httpLogger()->warn("HTTPS file PUT write to {}{} failed: {}", m_host, redactNfcUrl(target), result.toString());
             return makeIoError(m_host, 0, "HTTPS write: " + result.toString());
         }
 
@@ -517,7 +518,7 @@ Result<HttpResponse> HttpsRestClient::requestOnceFile(Connection& conn, const st
                                                                                   std::size_t) { handler(ec); });
             });
             !result.ok()) {
-            httpLogger()->warn("HTTPS file PUT read from {}{} failed: {}", m_host, target, result.toString());
+            httpLogger()->warn("HTTPS file PUT read from {}{} failed: {}", m_host, redactNfcUrl(target), result.toString());
             return makeIoError(m_host, 0, "HTTPS read: " + result.toString());
         }
 
@@ -532,11 +533,11 @@ Result<HttpResponse> HttpsRestClient::requestOnceFile(Connection& conn, const st
         for (const auto& field : res) {
             response.headers.push_back({std::string(field.name_string()), std::string(field.value())});
         }
-        httpLogger()->debug("<- {} {} ({} bytes) in {:.1f}ms", response.status, target, response.body.size(),
+        httpLogger()->debug("<- {} {} ({} bytes) in {:.1f}ms", response.status, redactNfcUrl(target), response.body.size(),
                          elapsedMs(start));
         return response;
     } catch (const std::exception& e) {
-        httpLogger()->warn("HTTPS file PUT {} failed: {}", target, e.what());
+        httpLogger()->warn("HTTPS file PUT {} failed: {}", redactNfcUrl(target), e.what());
         return makeIoError(m_host, 0, std::string("HTTPS file PUT failed: ") + e.what());
     }
 }
@@ -572,7 +573,7 @@ Result<HttpResponse> HttpsRestClient::requestOnceStream(Connection& conn, HttpMe
                                                           std::optional<std::uint64_t> contentLength) const
 {
     const auto start = Clock::now();
-    httpLogger()->debug("-> {} {} ({} stream body, no local staging)", methodName(method), target,
+    httpLogger()->debug("-> {} {} ({} stream body, no local staging)", methodName(method), redactNfcUrl(target),
                      contentLength ? "Content-Length " + std::to_string(*contentLength) : std::string("chunked"));
     try {
         http::request<http::buffer_body> req{toBeastVerb(method), target, 11};
@@ -617,7 +618,7 @@ Result<HttpResponse> HttpsRestClient::requestOnceStream(Connection& conn, HttpMe
                     req.body().more = true;
                 }
             } else if (lastWriteEc) {
-                httpLogger()->warn("HTTPS streamed {} write to {}{} failed: {}", methodName(method), m_host, target, lastWriteEc.message());
+                httpLogger()->warn("HTTPS streamed {} write to {}{} failed: {}", methodName(method), m_host, redactNfcUrl(target), lastWriteEc.message());
                 return makeIoError(m_host, 0, "HTTPS write: " + lastWriteEc.message());
             }
 
@@ -638,7 +639,7 @@ Result<HttpResponse> HttpsRestClient::requestOnceStream(Connection& conn, HttpMe
                 !result.ok()) {
                 // A real transport-level failure (not need_buffer, which never reaches here since it's
                 // translated to success above).
-                httpLogger()->warn("HTTPS streamed {} write to {}{} failed: {}", methodName(method), m_host, target, result.toString());
+                httpLogger()->warn("HTTPS streamed {} write to {}{} failed: {}", methodName(method), m_host, redactNfcUrl(target), result.toString());
                 return makeIoError(m_host, 0, "HTTPS write: " + result.toString());
             }
         }
@@ -652,7 +653,7 @@ Result<HttpResponse> HttpsRestClient::requestOnceStream(Connection& conn, HttpMe
                                                                                   std::size_t) { handler(ec); });
             });
             !result.ok()) {
-            httpLogger()->warn("HTTPS streamed {} read from {}{} failed: {}", methodName(method), m_host, target, result.toString());
+            httpLogger()->warn("HTTPS streamed {} read from {}{} failed: {}", methodName(method), m_host, redactNfcUrl(target), result.toString());
             return makeIoError(m_host, 0, "HTTPS read: " + result.toString());
         }
 
@@ -667,11 +668,11 @@ Result<HttpResponse> HttpsRestClient::requestOnceStream(Connection& conn, HttpMe
         for (const auto& field : res) {
             response.headers.push_back({std::string(field.name_string()), std::string(field.value())});
         }
-        httpLogger()->debug("<- {} {} ({} bytes) in {:.1f}ms", response.status, target, response.body.size(),
+        httpLogger()->debug("<- {} {} ({} bytes) in {:.1f}ms", response.status, redactNfcUrl(target), response.body.size(),
                          elapsedMs(start));
         return response;
     } catch (const std::exception& e) {
-        httpLogger()->warn("HTTPS streamed {} {} failed: {}", methodName(method), target, e.what());
+        httpLogger()->warn("HTTPS streamed {} {} failed: {}", methodName(method), redactNfcUrl(target), e.what());
         return makeIoError(m_host, 0, std::string("HTTPS streamed upload failed: ") + e.what());
     }
 }
@@ -736,7 +737,7 @@ Result<HttpResponse> HttpsRestClient::requestGetStream(const std::string& target
     Connection& conn = *connectResult.value();
 
     const auto start = Clock::now();
-    httpLogger()->debug("-> GET {} (streamed)", target);
+    httpLogger()->debug("-> GET {} (streamed)", redactNfcUrl(target));
     try {
         http::request<http::empty_body> req(http::verb::get, target, 11);
         req.set(http::field::host, m_host);
@@ -800,15 +801,15 @@ Result<HttpResponse> HttpsRestClient::requestGetStream(const std::string& target
                 continue;
             }
             if (Error consumed = consumer(std::span<const std::byte>(chunk.data(), filled)); !consumed.ok()) {
-                httpLogger()->debug("GET {} stopped by its consumer after {} bytes", target, total);
+                httpLogger()->debug("GET {} stopped by its consumer after {} bytes", redactNfcUrl(target), total);
                 return consumed;
             }
         }
-        httpLogger()->debug("<- {} {} ({} bytes streamed) in {:.1f}ms", response.status, target, total,
+        httpLogger()->debug("<- {} {} ({} bytes streamed) in {:.1f}ms", response.status, redactNfcUrl(target), total,
                             elapsedMs(start));
         return response;
     } catch (const std::exception& e) {
-        httpLogger()->warn("HTTPS streamed GET {} failed: {}", target, e.what());
+        httpLogger()->warn("HTTPS streamed GET {} failed: {}", redactNfcUrl(target), e.what());
         return makeIoError(m_host, 0, std::string("HTTPS streamed GET failed: ") + e.what());
     }
 }

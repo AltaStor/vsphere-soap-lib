@@ -28,8 +28,10 @@ struct VSphereNetworkAdapterInfo {
     std::string networkName;
     std::string macAddress;
     /// The portgroup's own VLAN id, when resolved: see `VimNetworkAdapterInfo::vlanId`'s doc comment on
-    /// when this is left unset (untagged, unresolved, or a standard-portgroup backing).
+    /// when this is left unset (untagged, unresolved, or a trunk).
     std::optional<int> vlanId;
+    /// The portgroup carries more than one VLAN: see `VimNetworkAdapterInfo::vlanTrunk`.
+    bool vlanTrunk = false;
     /// Runtime connection state: always false for a powered-off VM.
     bool connected = false;
     /// Configured to connect at power-on (`connectable.startConnected`): what "this adapter is on
