@@ -258,6 +258,9 @@ void parseObjectContentInto(pugi::xml_node objectContent, VimVmInfo& info)
 /// described just fine (matches this file's `warnings`-style tolerance elsewhere in the codebase for
 /// non-essential detail).
 ///
+/// vSphere's "every VLAN" id on a standard portgroup; also stands for a distributed trunk spec below.
+constexpr int kTrunkVlan = 4095;
+
 void resolveDistributedPortgroupDetails(VimSession& session, std::vector<VimNetworkAdapterInfo>& adapters)
 {
     std::vector<std::string> keys;
@@ -314,6 +317,9 @@ void resolveDistributedPortgroupDetails(VimSession& session, std::vector<VimNetw
                 //
                 if (const int vlanId = val.text().as_int(); vlanId > 0) {
                     vlanIds.emplace_back(key, vlanId);
+                } else if (val.child("start")) {
+                    // A trunk spec: an array of NumericRange, more than one VLAN.
+                    vlanIds.emplace_back(key, kTrunkVlan);
                 }
             }
         }
@@ -331,7 +337,80 @@ void resolveDistributedPortgroupDetails(VimSession& session, std::vector<VimNetw
         }
         for (const auto& [key, vlanId] : vlanIds) {
             if (key == adapter.portgroupKey) {
-                adapter.vlanId = vlanId;
+                if (vlanId == kTrunkVlan) {
+                    adapter.vlanTrunk = true;
+                } else {
+                    adapter.vlanId = vlanId;
+                }
+                break;
+            }
+        }
+    }
+}
+
+/// The VLAN of each adapter on a *standard* portgroup, which only the host knows: one
+/// `RetrievePropertiesEx` of the VM's host's `config.network.portgroup` (an ArrayOfHostPortGroup), each
+/// entry's `spec.name` matched against the adapter's `networkName`. `spec.vlanId` 1-4094 is the VLAN,
+/// 4095 every VLAN (a trunk to the guest), 0 untagged. Best-effort like the distributed lookup above: a
+/// failed call leaves the VLANs unresolved.
+///
+void resolveStandardPortgroupVlans(VimSession& session, const MoRef& host, std::vector<VimNetworkAdapterInfo>& adapters)
+{
+    if (host.value.empty()) {
+        return;
+    }
+    const bool any = std::any_of(adapters.begin(), adapters.end(), [](const VimNetworkAdapterInfo& adapter) {
+        return adapter.backingType == "VirtualEthernetCardNetworkBackingInfo" && !adapter.networkName.empty();
+    });
+    if (!any) {
+        return;
+    }
+
+    pugi::xml_document request = makeVimRequest("RetrievePropertiesEx", session.propertyCollector());
+    pugi::xml_node op = request.document_element();
+    pugi::xml_node specSet = op.append_child("specSet");
+    pugi::xml_node propSet = specSet.append_child("propSet");
+    propSet.append_child("type").text() = "HostSystem";
+    propSet.append_child("all").text() = "false";
+    propSet.append_child("pathSet").text() = "config.network.portgroup";
+    pugi::xml_node objectSet = specSet.append_child("objectSet");
+    pugi::xml_node obj = objectSet.append_child("obj");
+    obj.append_attribute("type") = "HostSystem";
+    obj.text() = host.value.c_str();
+    op.append_child("options");
+
+    auto callResult = session.call(op);
+    if (!callResult) {
+        return;
+    }
+    std::vector<std::pair<std::string, int>> vlans; // (portgroup name, spec.vlanId)
+    const pugi::xml_node result = returnval(soapBodyContent(callResult.value()));
+    for (pugi::xml_node objectContent = result.child("objects"); objectContent;
+         objectContent = objectContent.next_sibling("objects")) {
+        for (pugi::xml_node prop = objectContent.child("propSet"); prop; prop = prop.next_sibling("propSet")) {
+            if (std::string_view(prop.child("name").text().as_string()) != "config.network.portgroup") {
+                continue;
+            }
+            for (pugi::xml_node group = prop.child("val").first_child(); group; group = group.next_sibling()) {
+                const pugi::xml_node spec = group.child("spec");
+                const std::string name = spec.child("name").text().as_string();
+                if (!name.empty()) {
+                    vlans.emplace_back(name, spec.child("vlanId").text().as_int());
+                }
+            }
+        }
+    }
+    for (VimNetworkAdapterInfo& adapter : adapters) {
+        if (adapter.backingType != "VirtualEthernetCardNetworkBackingInfo") {
+            continue;
+        }
+        for (const auto& [name, vlanId] : vlans) {
+            if (name == adapter.networkName) {
+                if (vlanId == kTrunkVlan) {
+                    adapter.vlanTrunk = true;
+                } else if (vlanId > 0 && vlanId < kTrunkVlan) {
+                    adapter.vlanId = vlanId;
+                }
                 break;
             }
         }
@@ -486,6 +565,7 @@ Result<VimVmInfo> VimInventory::describeVm(const MoRef& vm)
         return Error(ErrorCode::InvalidArgument, "no such VirtualMachine: " + vm.value);
     }
     resolveDistributedPortgroupDetails(m_session, info.networkAdapters);
+    resolveStandardPortgroupVlans(m_session, info.host, info.networkAdapters);
     return info;
 }
 

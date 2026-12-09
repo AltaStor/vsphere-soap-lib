@@ -126,10 +126,15 @@ struct VimNetworkAdapterInfo {
     /// adapter isn't on a distributed portgroup, if that portgroup has no single-VLAN config (e.g.
     /// a PVLAN/trunk range spec instead of a plain `VlanIdSpec`), or if it's untagged (vlanId 0,
     /// vSphere's own "no VLAN" value).
-    /// Standard-portgroup VLAN ids live on the *host's* network config, not on the portgroup/device
-    /// itself, and are not resolved here, so a standard-portgroup-backed adapter never has one.
+    /// For a standard portgroup, whose VLAN lives on the *host's* network config, not on the
+    /// portgroup/device itself, `describeVm()` reads the VM's host's `config.network.portgroup` and
+    /// takes the `spec.vlanId` of the portgroup named `networkName`: 1-4094 is the VLAN;
+    /// 0 (untagged) and 4095 (every VLAN, see `vlanTrunk`) leave it unset.
     ///
     std::optional<int> vlanId;
+    /// The portgroup carries more than one VLAN (a standard portgroup's VLAN 4095, or a distributed
+    /// portgroup's trunk/PVLAN spec): no single VLAN can be given to the adapter elsewhere.
+    bool vlanTrunk = false;
     bool connected = false; ///< connectable.connected: runtime state, always false while powered off.
     bool startConnected = false; ///< connectable.startConnected: the configured "connect at power on".
 };

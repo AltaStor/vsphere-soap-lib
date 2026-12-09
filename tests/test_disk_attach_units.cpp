@@ -23,7 +23,7 @@ VimControllerInfo controllerWith(int key, std::string type, int busNumber, std::
 
 } // namespace
 
-// V2V-68: a CD/DVD drive at unit 0 (counted in usedUnitNumbers by describeVm) pushes the disk to the next unit.
+// A CD/DVD drive at unit 0 (counted in usedUnitNumbers by describeVm) pushes the disk to the next unit.
 TEST(ChooseControllerUnitAroundCdromTest, SkipsUnitTakenByCdrom)
 {
     VimVmInfo target; // the STR's VM: LSI Logic SAS, SATA with a CD/DVD drive at 0:0, IDE with one at 0:0
@@ -41,7 +41,7 @@ TEST(ChooseControllerUnitAroundCdromTest, SkipsUnitTakenByCdrom)
 
     auto automatic = chooseControllerAndUnit(target, ControllerSelector{});
     ASSERT_TRUE(automatic);
-    // V2V-94: on a VM without disks SCSI wins over SATA and IDE (it used to be IDE, the lowest key).
+    // On a VM without disks SCSI wins over SATA and IDE (it used to be IDE, the lowest key).
     EXPECT_EQ(automatic.value().controllerKey, 1000);
     EXPECT_EQ(automatic.value().unitNumber, 0);
 }

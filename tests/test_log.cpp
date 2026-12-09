@@ -86,3 +86,16 @@ TEST(LogLevelNames, MatchTheEnvironmentVariableValues)
 }
 
 } // namespace
+
+// An NFC lease URL works as a credential while its lease runs, so its ticket is never logged.
+TEST(RedactNfcUrl, HidesTheLeaseTicketOfAnNfcUrl)
+{
+    using VSphereSoap::Detail::redactNfcUrl;
+    EXPECT_EQ(redactNfcUrl("https://esxi.example/ha-nfc/52a1b2c3-0000-1111/vm-0.vmdk"),
+              "https://esxi.example/ha-nfc/***/vm-0.vmdk");
+    EXPECT_EQ(redactNfcUrl("/ha-nfc/52a1b2c3-0000-1111/vm.nvram"), "/ha-nfc/***/vm.nvram");
+    EXPECT_EQ(redactNfcUrl("https://vc.example/nfc/52f0aa/disk-0.vmdk"), "https://vc.example/nfc/***/disk-0.vmdk");
+    EXPECT_EQ(redactNfcUrl("/folder/vm/vm.vmdk?dcPath=ha-datacenter&dsName=ds1"),
+              "/folder/vm/vm.vmdk?dcPath=ha-datacenter&dsName=ds1");
+    EXPECT_EQ(redactNfcUrl("/ha-nfc/"), "/ha-nfc/");
+}

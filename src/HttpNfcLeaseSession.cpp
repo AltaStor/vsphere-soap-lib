@@ -517,7 +517,7 @@ Result<pugi::xml_document> createImportSpec(VimSession& session, const ImportVmS
     }
     // A guest OS id the chosen hardware version doesn't know is replaced, without a warning, by
     // "otherGuest" (confirmed live on ESXi 8.0.3: windows2019srv_64Guest at vmx-13). Refuse it rather than
-    // create a VM typed as something the caller didn't ask for (V2V-72).
+    // create a VM typed as something the caller didn't ask for.
     const pugi::xml_node configSpec = cisReturn.child("importSpec").child("configSpec");
     const std::string createdGuestId = configSpec.child("guestId").text().as_string();
     if (!spec.guestOsType.empty() && !createdGuestId.empty() && createdGuestId != spec.guestOsType) {
@@ -636,7 +636,7 @@ Result<std::unique_ptr<HttpNfcLeaseSession>> HttpNfcLeaseSession::begin(VimSessi
         const std::string url = substituteHostPlaceholder(rawUrl, session.soapHost());
         const bool isDisk = du.child("disk").text().as_bool();
         logger()->info("HttpNfcLease device URL: key='{}' importKey='{}' disk='{}' url='{}'", key, importKey, isDisk,
-                        url);
+                        redactNfcUrl(url));
         if (isDisk) {
             diskDeviceUrls.push_back(LeaseDeviceUrl{importKey, url, du.child("sslThumbprint").text().as_string()});
         }

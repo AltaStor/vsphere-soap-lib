@@ -487,10 +487,59 @@ TEST(NetworkMappingEnvelopeTest, DescribeVmParsesStandardPortgroupNetworkAdapter
     EXPECT_EQ(adapter.networkName, "Порт-группа A");
     EXPECT_FALSE(adapter.connected);
     EXPECT_TRUE(adapter.startConnected);
-    EXPECT_FALSE(adapter.vlanId.has_value()) << "standard-portgroup VLAN resolution is not implemented";
+    EXPECT_FALSE(adapter.vlanId.has_value()) << "no runtime.host, so the host's portgroups are not read";
 }
 
-// V2V-68: a CD/DVD drive occupies its controller unit just as a disk does, so a disk must not be put there.
+// A standard portgroup's VLAN is in its host's config.network.portgroup, read in one follow-up call.
+TEST(NetworkMappingEnvelopeTest, DescribeVmReadsStandardPortgroupVlansFromTheHost)
+{
+    SoapFixture fixture;
+    scriptSessionBootstrap(fixture.transport);
+    auto nic = [](int key, const char* portgroup) {
+        return std::string("<VirtualDevice xsi:type=\"VirtualE1000e\"><key>") + std::to_string(key) +
+               "</key><macAddress>00:50:56:aa:bb:0" + std::to_string(key % 10) +
+               "</macAddress><backing xsi:type=\"VirtualEthernetCardNetworkBackingInfo\"><deviceName>" + portgroup +
+               "</deviceName></backing></VirtualDevice>";
+    };
+    fixture.transport.queueForOperation(
+        "RetrievePropertiesEx",
+        xmlResponse("<soapenv:Envelope xmlns:soapenv=\"http://schemas.xmlsoap.org/soap/envelope/\">"
+                    "<soapenv:Body><RetrievePropertiesExResponse xmlns=\"urn:vim25\"><returnval><objects>"
+                    "<obj type=\"VirtualMachine\">vm-1</obj>"
+                    "<propSet><name>runtime.host</name><val type=\"HostSystem\">host-9</val></propSet>"
+                    "<propSet><name>config.hardware.device</name><val xsi:type=\"ArrayOfVirtualDevice\" "
+                    "xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">" +
+                    nic(4000, "VM Network") + nic(4001, "VLAN 10") + nic(4002, "Trunk") +
+                    "</val></propSet>"
+                    "</objects></returnval></RetrievePropertiesExResponse></soapenv:Body></soapenv:Envelope>"));
+    fixture.transport.queueForOperation(
+        "RetrievePropertiesEx",
+        xmlResponse("<soapenv:Envelope xmlns:soapenv=\"http://schemas.xmlsoap.org/soap/envelope/\">"
+                    "<soapenv:Body><RetrievePropertiesExResponse xmlns=\"urn:vim25\"><returnval><objects>"
+                    "<obj type=\"HostSystem\">host-9</obj>"
+                    "<propSet><name>config.network.portgroup</name><val>"
+                    "<HostPortGroup><key>a</key><spec><name>VM Network</name><vlanId>0</vlanId></spec></HostPortGroup>"
+                    "<HostPortGroup><key>b</key><spec><name>VLAN 10</name><vlanId>10</vlanId></spec></HostPortGroup>"
+                    "<HostPortGroup><key>c</key><spec><name>Trunk</name><vlanId>4095</vlanId></spec></HostPortGroup>"
+                    "</val></propSet>"
+                    "</objects></returnval></RetrievePropertiesExResponse></soapenv:Body></soapenv:Envelope>"));
+
+    auto session = VimSession::open(fixture.soap, "user", "pass");
+    ASSERT_TRUE(session.hasValue());
+    VimInventory inventory(*session.value());
+    auto info = inventory.describeVm(MoRef{"VirtualMachine", "vm-1"});
+    ASSERT_TRUE(info.hasValue());
+    const auto& adapters = info.value().networkAdapters;
+    ASSERT_EQ(adapters.size(), 3u);
+    EXPECT_FALSE(adapters[0].vlanId.has_value());
+    EXPECT_FALSE(adapters[0].vlanTrunk);
+    ASSERT_TRUE(adapters[1].vlanId.has_value());
+    EXPECT_EQ(*adapters[1].vlanId, 10);
+    EXPECT_FALSE(adapters[2].vlanId.has_value());
+    EXPECT_TRUE(adapters[2].vlanTrunk);
+}
+
+// A CD/DVD drive occupies its controller unit just as a disk does, so a disk must not be put there.
 TEST(NetworkMappingEnvelopeTest, DescribeVmCountsCdromDrivesAsUsedControllerUnits)
 {
     SoapFixture fixture;
