@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright © 2026 Norvitex OÜ (AltaStor.com)
+
 // vSphere datastore streaming upload target via HttpNfcLease
 
 #pragma once

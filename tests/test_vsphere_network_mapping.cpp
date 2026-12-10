@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright © 2026 Norvitex OÜ (AltaStor.com)
+
 // Unit tests for vSphere network mapping requests
 
 // Envelope-level unit tests for the network adapters of an imported VM: HttpNfcLeaseSession::begin()

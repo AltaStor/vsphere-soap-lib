@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright © 2026 Norvitex OÜ (AltaStor.com)
+
 // Stream-optimized VMDK streaming encoder
 
 #include "StreamOptimizedVmdkEncoder.hpp"

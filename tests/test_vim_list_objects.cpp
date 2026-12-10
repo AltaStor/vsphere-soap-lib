@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright © 2026 Norvitex OÜ (AltaStor.com)
+
 // Unit tests for vSphere inventory object listing
 
 // VimInventory::listObjects(): the ContainerView-based inventory read a caller uses for a standalone

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright © 2026 Norvitex OÜ (AltaStor.com)
+
 // Parallel read-ahead of a disk read through ranged requests
 
 #include "RangeReadAhead.hpp"

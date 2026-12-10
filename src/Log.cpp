@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright © 2026 Norvitex OÜ (AltaStor.com)
+
 // Diagnostics routing for the library's own log messages
 
 #include "vsphere-soap/Log.hpp"

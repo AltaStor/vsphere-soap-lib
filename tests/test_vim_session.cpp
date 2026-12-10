@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright © 2026 Norvitex OÜ (AltaStor.com)
+
 // Unit tests for the vSphere login session
 
 // The session reads ServiceContent on the baseline API version, then switches the client to the version the
