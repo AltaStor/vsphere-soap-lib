@@ -175,6 +175,31 @@ Error powerOffVm(ClientConnection& connection, const PublicVmLocator& vm)
     return runVmTask(connection, vm, "PowerOffVM_Task", "powering off");
 }
 
+Error shutdownGuest(ClientConnection& connection, const PublicVmLocator& vm)
+{
+    if (Error invalid = checkVmLocator(vm, "VmLocator"); !invalid.ok()) {
+        return invalid;
+    }
+    auto open = connection.get();
+    if (!open) {
+        return std::move(open).error();
+    }
+    Vim::VimSession& session = *open.value()->session;
+    Vim::VimInventory inventory(session);
+    auto vmMorefResult = findVm(inventory, vm);
+    if (!vmMorefResult) {
+        return std::move(vmMorefResult).error();
+    }
+    // Not a task: the call returns once the request reached VMware Tools.
+    logger()->info("shutting down the guest of VM {}", vmMorefResult.value().value);
+    pugi::xml_document request = Vim::makeVimRequest("ShutdownGuest", vmMorefResult.value());
+    auto callResult = session.call(request.document_element());
+    if (!callResult) {
+        return std::move(callResult).error();
+    }
+    return {};
+}
+
 Error destroyVm(ClientConnection& connection, const PublicVmLocator& vm)
 {
     return runVmTask(connection, vm, "Destroy_Task", "destroying");

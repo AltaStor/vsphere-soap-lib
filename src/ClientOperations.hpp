@@ -37,6 +37,7 @@ Result<std::vector<VSphereDiskSummary>> listVmDisks(ClientConnection& connection
 Result<std::string> getVmPowerState(ClientConnection& connection, const PublicVmLocator& vm);
 Error powerOnVm(ClientConnection& connection, const PublicVmLocator& vm);
 Error powerOffVm(ClientConnection& connection, const PublicVmLocator& vm);
+Error shutdownGuest(ClientConnection& connection, const PublicVmLocator& vm);
 Error destroyVm(ClientConnection& connection, const PublicVmLocator& vm);
 Error checkDatastoreWriteAccess(ClientConnection& connection, const std::string& datastoreName,
                                 const std::string& resourcePoolMoref);

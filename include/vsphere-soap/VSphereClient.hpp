@@ -70,6 +70,10 @@ public:
     Error powerOnVm(const VmLocator& vm);
     /// See the free function of the same name in VSphereVmNetworkInfo.hpp.
     Error powerOffVm(const VmLocator& vm);
+    /// `ShutdownGuest`: asks VMware Tools in the guest to shut it down. Returns once vSphere accepted the
+    /// request, not when the VM is off: poll the power state for that. Fails when VMware Tools is not
+    /// running or the VM is not powered on.
+    Error shutdownGuest(const VmLocator& vm);
     /// See the free function of the same name in VSphereVmNetworkInfo.hpp.
     Error destroyVm(const VmLocator& vm);
     /// See the free function of the same name in VSphereVmNetworkInfo.hpp.

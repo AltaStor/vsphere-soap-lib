@@ -58,6 +58,8 @@ Error VSphereClient::powerOnVm(const VmLocator& vm) { return Detail::powerOnVm(m
 
 Error VSphereClient::powerOffVm(const VmLocator& vm) { return Detail::powerOffVm(m_impl->m_connection, vm); }
 
+Error VSphereClient::shutdownGuest(const VmLocator& vm) { return Detail::shutdownGuest(m_impl->m_connection, vm); }
+
 Error VSphereClient::destroyVm(const VmLocator& vm) { return Detail::destroyVm(m_impl->m_connection, vm); }
 
 Error VSphereClient::checkDatastoreWriteAccess(const std::string& datastoreName, const std::string& resourcePoolMoref)
