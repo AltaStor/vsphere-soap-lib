@@ -147,7 +147,8 @@ Result<std::vector<VSphereDiskSummary>> listVmDisks(ClientConnection& connection
     std::vector<VSphereDiskSummary> out;
     out.reserve(vmInfoResult.value().disks.size());
     for (const Vim::VimDiskInfo& disk : vmInfoResult.value().disks) {
-        out.push_back(VSphereDiskSummary{disk.key, disk.capacityBytes, disk.thinProvisioned, disk.eagerlyScrub});
+        out.push_back(VSphereDiskSummary{disk.key, disk.capacityBytes, disk.thinProvisioned, disk.eagerlyScrub,
+                                         disk.rawFileName, disk.controllerKey, disk.unitNumber});
     }
     logger()->info("VM '{}' has {} disk(s)", vmInfoResult.value().name, out.size());
     return out;

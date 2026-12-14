@@ -68,6 +68,7 @@ Result<VSphereAttachResult> attachImportedDisk(ClientConnection& connection, con
 Result<std::string> releaseImportedDisk(ClientConnection& connection, const std::string& placeholderVmId,
                                         const std::string& datastorePath, const std::string& diskProvisioning);
 Result<bool> datastoreDiskExists(ClientConnection& connection, const std::string& datastorePath);
+Result<std::vector<VSphereDatastoreSpace>> listDatastoreSpace(ClientConnection& connection);
 Error eagerZeroAllDisks(ClientConnection& connection, const PublicVmLocator& vm);
 Error checkAttachPoint(ClientConnection& connection, const PublicVmLocator& targetVm,
                        const VSphereAttachControllerSpec& controller);

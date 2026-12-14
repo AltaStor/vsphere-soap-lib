@@ -139,6 +139,11 @@ Result<bool> VSphereClient::datastoreDiskExists(const std::string& datastorePath
     return Detail::datastoreDiskExists(m_impl->m_connection, datastorePath);
 }
 
+Result<std::vector<VSphereDatastoreSpace>> VSphereClient::listDatastoreSpace()
+{
+    return Detail::listDatastoreSpace(m_impl->m_connection);
+}
+
 Error VSphereClient::checkAttachPoint(const VmLocator& targetVm, const VSphereAttachControllerSpec& controller)
 {
     return Detail::checkAttachPoint(m_impl->m_connection, targetVm, controller);

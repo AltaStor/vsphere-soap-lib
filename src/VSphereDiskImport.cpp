@@ -6,6 +6,7 @@
 #include "vsphere-soap/VSphereDiskImport.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 
 #include "ClientOperations.hpp"
 #include "DatastorePath.hpp"
@@ -158,6 +159,31 @@ Result<bool> Detail::datastoreDiskExists(Detail::ClientConnection& connection, c
     return false;
 }
 
+Result<std::vector<VSphereDatastoreSpace>> Detail::listDatastoreSpace(Detail::ClientConnection& connection)
+{
+    auto open = connection.get();
+    if (!open) {
+        return std::move(open).error();
+    }
+    Vim::VimInventory inventory(*open.value()->session);
+    auto datastores = inventory.listObjects("Datastore", {"name", "summary.capacity", "summary.freeSpace"});
+    if (!datastores) {
+        return std::move(datastores).error();
+    }
+    std::vector<VSphereDatastoreSpace> out;
+    out.reserve(datastores.value().size());
+    for (const Vim::VimObjectProperties& ds : datastores.value()) {
+        const std::string capacity = ds.get("summary.capacity");
+        const std::string free = ds.get("summary.freeSpace");
+        if (capacity.empty() || free.empty()) {
+            continue; // an inaccessible datastore reports neither
+        }
+        out.push_back(VSphereDatastoreSpace{ds.get("name"), std::strtoull(capacity.c_str(), nullptr, 10),
+                                            std::strtoull(free.c_str(), nullptr, 10)});
+    }
+    return out;
+}
+
 Error Detail::eagerZeroAllDisks(Detail::ClientConnection& connection, const Detail::PublicVmLocator& vm)
 {
     if (Error invalid = Detail::checkVmLocator(vm, "VmLocator"); !invalid.ok()) {
@@ -256,6 +282,12 @@ Result<bool> datastoreDiskExists(const ConnectParams& params, const std::string&
 {
     Detail::ClientConnection connection(params);
     return Detail::datastoreDiskExists(connection, datastorePath);
+}
+
+Result<std::vector<VSphereDatastoreSpace>> listDatastoreSpace(const ConnectParams& params)
+{
+    Detail::ClientConnection connection(params);
+    return Detail::listDatastoreSpace(connection);
 }
 
 Error checkAttachPoint(const ConnectParams& params, const VmLocator& targetVm,
