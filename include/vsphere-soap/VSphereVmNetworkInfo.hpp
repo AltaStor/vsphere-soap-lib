@@ -77,6 +77,10 @@ struct VSphereDiskSummary {
     /// (`!thinProvisioned && !eagerlyScrub`), eager-zeroed-thick (`!thinProvisioned && eagerlyScrub`).
     bool thinProvisioned = false;
     bool eagerlyScrub = false;
+    /// `backing.fileName`, e.g. "[datastore1] myvm/myvm.vmdk".
+    std::string fileName;
+    int controllerKey = 0;
+    int unitNumber = 0;
 };
 
 /// Connects, logs in, resolves `vm`, and returns every virtual disk currently attached to it (in

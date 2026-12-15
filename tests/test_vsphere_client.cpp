@@ -295,5 +295,148 @@ TEST_F(FolderPutKeepAliveTest, ResultFromFreeFunctionKeepsItsOwnSessionLoggedIn)
     EXPECT_EQ(count("Logout"), 1);
 }
 
+// --- change tracking (warm migration) ---
+
+HttpResponse soapFault(const std::string& faultType, const std::string& message)
+{
+    HttpResponse response;
+    response.status = 500;
+    response.body = "<soapenv:Envelope xmlns:soapenv=\"http://schemas.xmlsoap.org/soap/envelope/\"><soapenv:Body>"
+                    "<soapenv:Fault><faultcode>ServerFaultCode</faultcode><faultstring>" +
+                    message + "</faultstring><detail><" + faultType +
+                    "Fault xmlns=\"urn:vim25\"/></detail></soapenv:Fault></soapenv:Body></soapenv:Envelope>";
+    return response;
+}
+
+const VSphereSoap::Test::FakeHttpTransport::RecordedRequest* lastOf(const FakeHttpTransport& fake,
+                                                                    const std::string& operation)
+{
+    const FakeHttpTransport::RecordedRequest* found = nullptr;
+    for (const auto& request : fake.m_requests) {
+        if (FakeHttpTransport::operationOf(request.body) == operation) {
+            found = &request;
+        }
+    }
+    return found;
+}
+
+TEST_F(VSphereClientTest, ChangedAreasWithoutASnapshotOmitTheSnapshotAndComeBackMerged)
+{
+    scriptLogin();
+    m_fake.queueForOperation(
+        "QueryChangedDiskAreas",
+        soapResponse("<QueryChangedDiskAreasResponse xmlns=\"urn:vim25\"><returnval><startOffset>0</startOffset>"
+                     "<length>8388608</length>"
+                     "<changedArea><start>1048576</start><length>65536</length></changedArea>"
+                     "<changedArea><start>0</start><length>4096</length></changedArea>"
+                     "<changedArea><start>1114112</start><length>65536</length></changedArea>"
+                     "</returnval></QueryChangedDiskAreasResponse>"));
+
+    auto client = VSphereClient::open(m_params);
+    ASSERT_TRUE(client) << client.error().toString();
+    auto areas = client.value()->queryChangedDiskAreas(m_vm, "", "2000", "52 aa/7", 8u << 20);
+    ASSERT_TRUE(areas) << areas.error().toString();
+    ASSERT_EQ(areas.value().size(), 2u);
+    EXPECT_EQ(areas.value()[0].offset, 0u);
+    EXPECT_EQ(areas.value()[0].length, 4096u);
+    EXPECT_EQ(areas.value()[1].offset, 1048576u);
+    EXPECT_EQ(areas.value()[1].length, 131072u); // the two touching areas, joined
+
+    const auto* request = lastOf(m_fake, "QueryChangedDiskAreas");
+    ASSERT_NE(request, nullptr);
+    EXPECT_EQ(request->body.find("<snapshot"), std::string::npos) << request->body;
+    EXPECT_NE(request->body.find("<changeId>52 aa/7</changeId>"), std::string::npos) << request->body;
+    EXPECT_NE(request->body.find("<deviceKey>2000</deviceKey>"), std::string::npos) << request->body;
+
+    auto atSnapshot = client.value()->queryChangedDiskAreas(m_vm, "snapshot-9", "2000", "52 aa/7", 8u << 20);
+    ASSERT_TRUE(atSnapshot) << atSnapshot.error().toString();
+    EXPECT_NE(lastOf(m_fake, "QueryChangedDiskAreas")->body.find(">snapshot-9</snapshot>"), std::string::npos);
+}
+
+TEST_F(VSphereClientTest, ARefusedChangedAreaQueryIsInvalidArgumentAndATransportFailureIsIoError)
+{
+    scriptLogin();
+    m_fake.queueForOperation("QueryChangedDiskAreas",
+                             soapFault("FileFault", "Error caused by file /vmfs/volumes/ds/vm/vm-ctk.vmdk"));
+
+    auto client = VSphereClient::open(m_params);
+    ASSERT_TRUE(client) << client.error().toString();
+    auto refused = client.value()->queryChangedDiskAreas(m_vm, "snapshot-9", "2000", "52 aa/7", 8u << 20);
+    ASSERT_FALSE(refused);
+    EXPECT_EQ(refused.error().code(), ErrorCode::InvalidArgument) << refused.error().toString();
+    EXPECT_NE(refused.error().message().find("FileFault"), std::string::npos) << refused.error().toString();
+
+    m_fake.forgetOperation("QueryChangedDiskAreas"); // now nothing answers: a transport failure
+    auto unreachable = client.value()->queryChangedDiskAreas(m_vm, "snapshot-9", "2000", "52 aa/7", 8u << 20);
+    ASSERT_FALSE(unreachable);
+    EXPECT_EQ(unreachable.error().code(), ErrorCode::IoError) << unreachable.error().toString();
+
+    auto noChangeId = client.value()->queryChangedDiskAreas(m_vm, "", "2000", "", 8u << 20);
+    ASSERT_FALSE(noChangeId);
+    EXPECT_EQ(noChangeId.error().code(), ErrorCode::InvalidArgument);
+}
+
+TEST_F(VSphereClientTest, EnableChangeTrackingReconfiguresTheVmAndWaitsForTheTask)
+{
+    scriptLogin();
+    scriptVm(); // RetrievePropertiesEx answers the task wait with info.state=success
+    m_fake.queueForOperation("ReconfigVM_Task",
+                             soapResponse("<ReconfigVM_TaskResponse xmlns=\"urn:vim25\">"
+                                          "<returnval type=\"Task\">task-8</returnval></ReconfigVM_TaskResponse>"));
+
+    auto client = VSphereClient::open(m_params);
+    ASSERT_TRUE(client) << client.error().toString();
+    const Error enabled = client.value()->enableChangeTracking(m_vm);
+    ASSERT_TRUE(enabled.ok()) << enabled.toString();
+    const auto* request = lastOf(m_fake, "ReconfigVM_Task");
+    ASSERT_NE(request, nullptr);
+    EXPECT_NE(request->body.find("<spec><changeTrackingEnabled>true</changeTrackingEnabled></spec>"),
+              std::string::npos)
+        << request->body;
+    EXPECT_NE(request->body.find(">vm-42<"), std::string::npos) << request->body;
+}
+
+TEST_F(VSphereClientTest, DescribeChangeTrackingReportsCbtToolsAndPerDiskEligibility)
+{
+    scriptLogin();
+    const std::string devices =
+        "<VirtualDevice xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"VirtualDisk\">"
+        "<key>2000</key><controllerKey>1000</controllerKey><unitNumber>0</unitNumber>"
+        "<capacityInBytes>67108864</capacityInBytes>"
+        "<backing xsi:type=\"VirtualDiskFlatVer2BackingInfo\"><fileName>[ds] vm/vm.vmdk</fileName>"
+        "<diskMode>persistent</diskMode><changeId>52 aa bb/12</changeId></backing></VirtualDevice>"
+        "<VirtualDevice xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"VirtualDisk\">"
+        "<key>2001</key><controllerKey>1000</controllerKey><unitNumber>1</unitNumber>"
+        "<capacityInBytes>33554432</capacityInBytes>"
+        "<backing xsi:type=\"VirtualDiskFlatVer2BackingInfo\"><fileName>[ds] vm/vm_1.vmdk</fileName>"
+        "<diskMode>independent_persistent</diskMode></backing></VirtualDevice>";
+    m_fake.queueForOperation(
+        "RetrievePropertiesEx",
+        objectResponse("VirtualMachine", "vm-42",
+                       prop("name", "web01") + prop("runtime.powerState", "poweredOn") +
+                           prop("config.uuid", "4211-aaaa") + prop("config.version", "vmx-19") +
+                           prop("config.changeTrackingEnabled", "true") +
+                           "<propSet><name>config.hardware.device</name><val>" + devices + "</val></propSet>" +
+                           prop("guest.toolsRunningStatus", "guestToolsRunning") +
+                           prop("runtime.consolidationNeeded", "false")));
+
+    auto client = VSphereClient::open(m_params);
+    ASSERT_TRUE(client) << client.error().toString();
+    auto vm = client.value()->describeChangeTracking(m_vm);
+    ASSERT_TRUE(vm) << vm.error().toString();
+    EXPECT_EQ(vm.value().name, "web01");
+    EXPECT_EQ(vm.value().powerState, "poweredOn");
+    EXPECT_TRUE(vm.value().changeTrackingEnabled);
+    EXPECT_EQ(vm.value().toolsRunningStatus, "guestToolsRunning");
+    EXPECT_FALSE(vm.value().consolidationNeeded);
+    ASSERT_EQ(vm.value().disks.size(), 2u);
+    EXPECT_EQ(vm.value().disks[0].key, "2000");
+    EXPECT_EQ(vm.value().disks[0].capacityBytes, 67108864u);
+    EXPECT_EQ(vm.value().disks[0].changeId, "52 aa bb/12");
+    EXPECT_EQ(vm.value().disks[0].cbtUnsupportedReason, "");
+    EXPECT_EQ(vm.value().disks[1].changeId, "");
+    EXPECT_NE(vm.value().disks[1].cbtUnsupportedReason.find("independent"), std::string::npos);
+}
+
 } // namespace
 } // namespace VSphereSoap

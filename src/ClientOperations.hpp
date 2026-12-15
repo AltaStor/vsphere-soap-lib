@@ -20,6 +20,8 @@
 #include "vsphere-soap/VSphereFolderPutImport.hpp"
 #include "vsphere-soap/VSphereImportSession.hpp"
 #include "vsphere-soap/VSpherePlacement.hpp"
+#include "vsphere-soap/VSphereChangeTracking.hpp"
+#include "vsphere-soap/VSphereSnapshots.hpp"
 #include "vsphere-soap/VSphereVmNetworkInfo.hpp"
 
 namespace VSphereSoap::Detail {
@@ -35,9 +37,28 @@ Result<std::vector<VSphereDiskSummary>> listVmDisks(ClientConnection& connection
 Result<std::string> getVmPowerState(ClientConnection& connection, const PublicVmLocator& vm);
 Error powerOnVm(ClientConnection& connection, const PublicVmLocator& vm);
 Error powerOffVm(ClientConnection& connection, const PublicVmLocator& vm);
+Error shutdownGuest(ClientConnection& connection, const PublicVmLocator& vm);
 Error destroyVm(ClientConnection& connection, const PublicVmLocator& vm);
 Error checkDatastoreWriteAccess(ClientConnection& connection, const std::string& datastoreName,
                                 const std::string& resourcePoolMoref);
+
+// VSphereSnapshots.cpp
+Result<std::vector<VSphereSnapshotInfo>> listSnapshots(ClientConnection& connection, const PublicVmLocator& vm);
+Result<std::string> createSnapshot(ClientConnection& connection, const PublicVmLocator& vm,
+                                   const VSphereSnapshotSpec& spec);
+Result<VSphereSnapshotRemoval> removeSnapshot(ClientConnection& connection, const PublicVmLocator& vm,
+                                              const std::string& snapshotMoref);
+Result<std::vector<std::string>> findVmsByName(ClientConnection& connection, const std::string& name);
+Result<std::string> findVmMoref(ClientConnection& connection, const PublicVmLocator& vm);
+Result<VSphereCbtVm> describeChangeTracking(ClientConnection& connection, const PublicVmLocator& vm);
+Result<std::vector<VSphereCbtDisk>> describeSnapshotChangeTracking(ClientConnection& connection,
+                                                                   const PublicVmLocator& vm,
+                                                                   const std::string& snapshotMoref);
+Error enableChangeTracking(ClientConnection& connection, const PublicVmLocator& vm);
+Result<std::vector<DiskExtent>> queryChangedDiskAreas(ClientConnection& connection, const PublicVmLocator& vm,
+                                                      const std::string& snapshotMoref,
+                                                      const std::string& deviceKey, const std::string& changeId,
+                                                      std::uint64_t capacityBytes);
 
 // VSpherePlacement.cpp
 Result<VSpherePlacement> resolvePlacement(ClientConnection& connection, const VSpherePlacementSpec& spec);
@@ -47,6 +68,7 @@ Result<VSphereAttachResult> attachImportedDisk(ClientConnection& connection, con
 Result<std::string> releaseImportedDisk(ClientConnection& connection, const std::string& placeholderVmId,
                                         const std::string& datastorePath, const std::string& diskProvisioning);
 Result<bool> datastoreDiskExists(ClientConnection& connection, const std::string& datastorePath);
+Result<std::vector<VSphereDatastoreSpace>> listDatastoreSpace(ClientConnection& connection);
 Error eagerZeroAllDisks(ClientConnection& connection, const PublicVmLocator& vm);
 Error checkAttachPoint(ClientConnection& connection, const PublicVmLocator& targetVm,
                        const VSphereAttachControllerSpec& controller);

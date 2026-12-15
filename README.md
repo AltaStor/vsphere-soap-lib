@@ -22,6 +22,7 @@ The behaviour behind each path, including what live testing against real vCenter
 | Overwrite a disk in place | `prepareFolderPutOverwrite`, `VSphereFolderPutBackend`, `finishFolderPutOverwrite` | `vsphere-soap/VSphereFolderPutImport.hpp` | One PUT of a powered-off VM's flat disk file, then a reset of the VM's CBT, since ESXi does not see the write. |
 | Placement by name | `resolvePlacement` | `vsphere-soap/VSpherePlacement.hpp` | Datastore, cluster or host, resource pool and VM folder names to the ids an import takes. |
 | VM queries and actions | `listVmDisks`, `listVmNetworkAdapters`, `getVmNotes`, `getVmPowerState`, `powerOnVm`, `powerOffVm`, `destroyVm`, `checkDatastoreWriteAccess` | `vsphere-soap/VSphereVmNetworkInfo.hpp` | One-shot calls, each on its own session. |
+| Datastore space | `listDatastoreSpace` | `vsphere-soap/VSphereDiskImport.hpp` | Every datastore's `summary.capacity` and `summary.freeSpace`; a warm migration polls it while its snapshot grows. |
 | Raw vSphere calls | `SoapClient`, `VimSession`, `VimInventory`, `HttpsRestClient` | `vsphere-soap/vim/*.hpp` | The SOAP layer the rest is built on, for calls the high-level API doesn't cover. Namespace `VSphereSoap::Vim`; exposes pugixml types. |
 
 Every fallible call returns `VSphereSoap::Result<T>`, or a bare `VSphereSoap::Error` when there is no value;

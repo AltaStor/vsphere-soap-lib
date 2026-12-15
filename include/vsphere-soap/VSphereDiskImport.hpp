@@ -14,8 +14,10 @@
 // VSphereImportSession.hpp/VSphereDatastoreBackend.hpp), this function moves that disk onto
 // a caller-chosen, already-existing target VM and deletes the placeholder.
 
+#include <cstdint>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "vsphere-soap/Result.hpp"
 #include "vsphere-soap/VmwareSoapDisk.hpp" // reuses ConnectParams/VmLocator
@@ -102,6 +104,19 @@ VSphereSoap::Result<std::string> releaseImportedDisk(const ConnectParams& params
 ///
 /// One login per call; see VSphereClient (VSphereClient.hpp) to run several calls on one login.
 VSphereSoap::Result<bool> datastoreDiskExists(const ConnectParams& params, const std::string& datastorePath);
+
+/// One datastore's size and free space (`summary.capacity`, `summary.freeSpace`).
+struct VSphereDatastoreSpace {
+    std::string name;
+    std::uint64_t capacityBytes = 0;
+    std::uint64_t freeBytes = 0;
+};
+
+/// The size and free space of every datastore in the inventory. A warm migration polls this while a snapshot
+/// of its own grows on the source's datastores.
+///
+/// One login per call; see VSphereClient (VSphereClient.hpp) to run several calls on one login.
+VSphereSoap::Result<std::vector<VSphereDatastoreSpace>> listDatastoreSpace(const ConnectParams& params);
 
 /// Checks, without changing anything, that a disk can be attached to `targetVm` as `controller` asks: the
 /// controller type is known, the VM has a matching controller (or `createIfMissing` is set), and that

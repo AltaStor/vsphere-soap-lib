@@ -148,6 +148,7 @@ add_library(vsphere-soap STATIC
     src/VmLookup.cpp
     src/VimConnection.cpp
     src/VSphereClient.cpp
+    src/VSphereSnapshots.cpp
 )
 add_library(VSphereSoap::vsphere-soap ALIAS vsphere-soap)
 

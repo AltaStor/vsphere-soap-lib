@@ -58,11 +58,63 @@ Error VSphereClient::powerOnVm(const VmLocator& vm) { return Detail::powerOnVm(m
 
 Error VSphereClient::powerOffVm(const VmLocator& vm) { return Detail::powerOffVm(m_impl->m_connection, vm); }
 
+Error VSphereClient::shutdownGuest(const VmLocator& vm) { return Detail::shutdownGuest(m_impl->m_connection, vm); }
+
 Error VSphereClient::destroyVm(const VmLocator& vm) { return Detail::destroyVm(m_impl->m_connection, vm); }
 
 Error VSphereClient::checkDatastoreWriteAccess(const std::string& datastoreName, const std::string& resourcePoolMoref)
 {
     return Detail::checkDatastoreWriteAccess(m_impl->m_connection, datastoreName, resourcePoolMoref);
+}
+
+Result<std::string> VSphereClient::findVmMoref(const VmLocator& vm)
+{
+    return Detail::findVmMoref(m_impl->m_connection, vm);
+}
+
+Result<std::vector<std::string>> VSphereClient::findVmsByName(const std::string& name)
+{
+    return Detail::findVmsByName(m_impl->m_connection, name);
+}
+
+Result<std::vector<VSphereSnapshotInfo>> VSphereClient::listSnapshots(const VmLocator& vm)
+{
+    return Detail::listSnapshots(m_impl->m_connection, vm);
+}
+
+Result<std::string> VSphereClient::createSnapshot(const VmLocator& vm, const VSphereSnapshotSpec& spec)
+{
+    return Detail::createSnapshot(m_impl->m_connection, vm, spec);
+}
+
+Result<VSphereSnapshotRemoval> VSphereClient::removeSnapshot(const VmLocator& vm, const std::string& snapshotMoref)
+{
+    return Detail::removeSnapshot(m_impl->m_connection, vm, snapshotMoref);
+}
+
+Result<VSphereCbtVm> VSphereClient::describeChangeTracking(const VmLocator& vm)
+{
+    return Detail::describeChangeTracking(m_impl->m_connection, vm);
+}
+
+Result<std::vector<VSphereCbtDisk>> VSphereClient::describeSnapshotChangeTracking(const VmLocator& vm,
+                                                                                  const std::string& snapshotMoref)
+{
+    return Detail::describeSnapshotChangeTracking(m_impl->m_connection, vm, snapshotMoref);
+}
+
+Error VSphereClient::enableChangeTracking(const VmLocator& vm)
+{
+    return Detail::enableChangeTracking(m_impl->m_connection, vm);
+}
+
+Result<std::vector<DiskExtent>> VSphereClient::queryChangedDiskAreas(const VmLocator& vm,
+                                                                     const std::string& snapshotMoref,
+                                                                     const std::string& deviceKey,
+                                                                     const std::string& changeId,
+                                                                     std::uint64_t capacityBytes)
+{
+    return Detail::queryChangedDiskAreas(m_impl->m_connection, vm, snapshotMoref, deviceKey, changeId, capacityBytes);
 }
 
 Result<VSpherePlacement> VSphereClient::resolvePlacement(const VSpherePlacementSpec& spec)
@@ -85,6 +137,11 @@ Result<std::string> VSphereClient::releaseImportedDisk(const std::string& placeh
 Result<bool> VSphereClient::datastoreDiskExists(const std::string& datastorePath)
 {
     return Detail::datastoreDiskExists(m_impl->m_connection, datastorePath);
+}
+
+Result<std::vector<VSphereDatastoreSpace>> VSphereClient::listDatastoreSpace()
+{
+    return Detail::listDatastoreSpace(m_impl->m_connection);
 }
 
 Error VSphereClient::checkAttachPoint(const VmLocator& targetVm, const VSphereAttachControllerSpec& controller)
