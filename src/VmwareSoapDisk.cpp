@@ -468,7 +468,7 @@ Result<std::unique_ptr<VmwareSoapDisk>> VmwareSoapDisk::open(const ConnectParams
     //
     const std::string snapshotName =
         params.cbtSnapshotName.empty() ? std::string(Detail::kDefaultCbtBaselineSnapshotName) : params.cbtSnapshotName;
-    if (params.snapshotMoref.empty()) {
+    if (params.snapshotMoref.empty() && !params.probeOnly) {
         if (auto cleanup = Detail::SnapshotScope::removeIfExists(*impl->m_session, impl->m_vm, snapshotName);
             !cleanup.ok()) {
             logger()->warn("stale-snapshot cleanup for {} {} failed: {} -- proceeding anyway; disk reads may target "
@@ -515,9 +515,17 @@ Result<std::unique_ptr<VmwareSoapDisk>> VmwareSoapDisk::open(const ConnectParams
     const bool exported = !params.snapshotMoref.empty() || vmInfo.powerState == Vim::VimPowerState::PoweredOn ||
                           !impl->m_disk.parents.empty();
 
+    if (params.probeOnly && exported && params.snapshotMoref.empty()) {
+        return Error(ErrorCode::NotImplemented, "disk '" + impl->m_disk.key + "' of VM '" + vmInfo.name +
+                                                    "' can be read only through a snapshot (" +
+                                                    (impl->m_disk.parents.empty() ? "the VM is running"
+                                                                                  : "it has snapshot deltas") +
+                                                    "), which a look that changes nothing does not take");
+    }
     Vim::CbtQuery cbt(*impl->m_session);
-    const Error eligible = params.useCbt ? cbt.checkEligible(vmInfo, impl->m_disk)
-                                         : Error(ErrorCode::NotImplemented, "CBT was not requested");
+    const Error eligible = params.useCbt && !params.probeOnly
+                               ? cbt.checkEligible(vmInfo, impl->m_disk)
+                               : Error(ErrorCode::NotImplemented, "CBT was not requested");
     if (!params.cbtChangeId.empty() && !eligible.ok()) {
         return Error(ErrorCode::NotImplemented, "an incremental read needs CBT: " + eligible.message());
     }
@@ -594,9 +602,16 @@ Result<std::unique_ptr<VmwareSoapDisk>> VmwareSoapDisk::open(const ConnectParams
     }
 
     if (exported) {
+        // A powered-off VM (with a snapshot chain) read at a snapshot taken here: the VM as it is holds the
+        // same, so a host that exports no snapshot (some standalone ESXi hosts) exports the VM instead.
+        const Vim::MoRef exportVmInstead = params.snapshotMoref.empty() &&
+                                                   vmInfo.powerState == Vim::VimPowerState::PoweredOff
+                                               ? impl->m_vm
+                                               : Vim::MoRef{};
         auto exportResult = Detail::ExportStreamReader::open(*impl->m_session, params.host, snapshot,
                                                              controllerSlot(vmInfo, impl->m_disk),
-                                                             impl->m_virtualSizeBytes, params.verifyTlsCertificate);
+                                                             impl->m_virtualSizeBytes, params.verifyTlsCertificate,
+                                                             {}, exportVmInstead);
         if (!exportResult) {
             logger()->warn("export of disk '{}' on {} failed: {}", impl->m_disk.key, params.host,
                            exportResult.error().toString());

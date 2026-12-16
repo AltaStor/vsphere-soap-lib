@@ -111,10 +111,17 @@ Result<std::unique_ptr<ExportStreamReader>> ExportStreamReader::open(VimSession&
                                                                      const std::string& controllerSlot,
                                                                      std::uint64_t capacityBytes,
                                                                      bool verifyTlsCertificate,
-                                                                     const ExportTransportFactory& transportFactory)
+                                                                     const ExportTransportFactory& transportFactory,
+                                                                     const MoRef& exportVmInstead)
 {
     pugi::xml_document request = makeVimRequest("ExportSnapshot", snapshot);
     auto exported = session.call(request.document_element());
+    if (!exported && !exportVmInstead.empty() && exported.error().message().find("NotSupported") != std::string::npos) {
+        logger()->info("{} does not export a snapshot ({}); exporting the powered-off VM {} instead", vcHost,
+                       exported.error().message(), exportVmInstead.value);
+        pugi::xml_document vmRequest = makeVimRequest("ExportVm", exportVmInstead);
+        exported = session.call(vmRequest.document_element());
+    }
     if (!exported) {
         return std::move(exported).error();
     }

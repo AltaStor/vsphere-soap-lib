@@ -91,6 +91,11 @@ struct VimDiskInfo {
     /// The backing's parents from `backing.parent`, nearest first and the base disk last.
     /// Empty when the disk has no snapshot deltas.
     std::vector<VimDiskBacking> parents;
+    /// What the disk's files take on the datastore: the sizes `layoutEx` reports for every file of its
+    /// chain (descriptors, extents, snapshot deltas), filled by `describeVm()`. For a thin disk an upper
+    /// bound of the data a copy writes (allocated blocks may hold zeros). Unset when the host did not
+    /// report the layout.
+    std::optional<std::uint64_t> allocatedBytes;
 
     /// The device this disk is attached to and its SCSI/SATA/NVMe/IDE unit number on that controller:
     /// `0` for both is a valid real value (key/unit `0` exist), so callers needing "was this populated"

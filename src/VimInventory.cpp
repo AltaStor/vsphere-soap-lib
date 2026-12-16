@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <map>
 #include <string_view>
 #include <utility>
 
@@ -216,8 +217,40 @@ void parseDevices(pugi::xml_node deviceArrayVal, std::vector<VimDiskInfo>& disks
     }
 }
 
+// layoutEx.file (key -> size) and layoutEx.disk (disk key -> its chain's file keys): each disk's
+// allocatedBytes is the sum of its files' sizes. Applied once both properties are read.
+void applyLayoutEx(pugi::xml_node files, pugi::xml_node diskLayouts, std::vector<VimDiskInfo>& disks)
+{
+    std::map<std::string, std::uint64_t> sizeOfFile;
+    for (pugi::xml_node f = files.first_child(); f; f = f.next_sibling()) {
+        sizeOfFile[f.child("key").text().as_string()] = f.child("size").text().as_ullong();
+    }
+    for (pugi::xml_node layout = diskLayouts.first_child(); layout; layout = layout.next_sibling()) {
+        const std::string key = layout.child("key").text().as_string();
+        auto disk = std::find_if(disks.begin(), disks.end(), [&](const VimDiskInfo& d) { return d.key == key; });
+        if (disk == disks.end()) {
+            continue;
+        }
+        std::uint64_t total = 0;
+        bool any = false;
+        for (pugi::xml_node link = layout.child("chain"); link; link = link.next_sibling("chain")) {
+            for (pugi::xml_node fileKey = link.child("fileKey"); fileKey; fileKey = fileKey.next_sibling("fileKey")) {
+                if (auto it = sizeOfFile.find(fileKey.text().as_string()); it != sizeOfFile.end()) {
+                    total += it->second;
+                    any = true;
+                }
+            }
+        }
+        if (any) {
+            disk->allocatedBytes = total;
+        }
+    }
+}
+
 void parseObjectContentInto(pugi::xml_node objectContent, VimVmInfo& info)
 {
+    pugi::xml_node layoutFiles;
+    pugi::xml_node layoutDisks;
     for (pugi::xml_node prop = objectContent.child("propSet"); prop; prop = prop.next_sibling("propSet")) {
         const std::string name = prop.child("name").text().as_string();
         const pugi::xml_node val = prop.child("val");
@@ -248,7 +281,14 @@ void parseObjectContentInto(pugi::xml_node objectContent, VimVmInfo& info)
             info.numCpu = val.text().as_uint();
         } else if (name == "config.hardware.memoryMB") {
             info.memoryMb = val.text().as_ullong();
+        } else if (name == "layoutEx.file") {
+            layoutFiles = val;
+        } else if (name == "layoutEx.disk") {
+            layoutDisks = val;
         }
+    }
+    if (layoutFiles && layoutDisks) {
+        applyLayoutEx(layoutFiles, layoutDisks, info.disks);
     }
 }
 
@@ -545,7 +585,8 @@ Result<VimVmInfo> VimInventory::describeVm(const MoRef& vm)
     for (const char* path : {"name", "runtime.powerState", "runtime.host", "config.uuid", "config.firmware",
                               "config.version", "guest.guestId", "config.changeTrackingEnabled",
                               "config.hardware.device", "config.files.vmPathName", "config.annotation",
-                              "config.hardware.numCPU", "config.hardware.memoryMB"}) {
+                              "config.hardware.numCPU", "config.hardware.memoryMB", "layoutEx.file",
+                              "layoutEx.disk"}) {
         propSet.append_child("pathSet").text() = path;
     }
     pugi::xml_node objectSet = specSet.append_child("objectSet");

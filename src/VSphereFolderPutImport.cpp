@@ -460,6 +460,58 @@ Result<VSphereFolderPutPrepResult> prepareFolderPutImport(const ConnectParams& p
     return Detail::prepareFolderPutImport(connection, spec);
 }
 
+Result<bool> vmFolderFileExists(const ConnectParams& params, const VmLocator& vm, const std::string& fileName)
+{
+    if (fileName.empty()) {
+        return Error(ErrorCode::InvalidArgument, "vmFolderFileExists: fileName is required");
+    }
+    if (Error invalid = Detail::checkVmLocator(vm, "vm"); !invalid.ok()) {
+        return invalid;
+    }
+    Detail::ClientConnection connection(params);
+    auto open = connection.get();
+    if (!open) {
+        return std::move(open).error();
+    }
+    Vim::IHttpTransport* transport = open.value()->transport.get();
+    Vim::SoapClient* soap = open.value()->soap.get();
+    Vim::VimInventory inventory(*open.value()->session);
+    auto moref = Detail::findVm(inventory, vm);
+    if (!moref) {
+        return std::move(moref).error();
+    }
+    auto info = inventory.describeVm(moref.value());
+    if (!info) {
+        return std::move(info).error();
+    }
+    auto parsedVmPath = Vim::parseDatastorePath(info.value().vmPathName);
+    if (!parsedVmPath) {
+        return Error(ErrorCode::InvalidFormat, "could not parse the VM's config.files.vmPathName: " +
+                                                    info.value().vmPathName);
+    }
+    const auto lastSlash = parsedVmPath->second.find_last_of('/');
+    const std::string vmDir =
+        lastSlash == std::string::npos ? std::string() : parsedVmPath->second.substr(0, lastSlash);
+    auto dcName = inventory.resolveDatacenterName(moref.value());
+    if (!dcName) {
+        return std::move(dcName).error();
+    }
+    const std::string name = ensureVmdkExtension(fileName);
+    const std::string descriptor = vmDir.empty() ? name : vmDir + "/" + name;
+    const std::string query = "dcPath=" + urlEncode(dcName.value()) + "&dsName=" + urlEncode(parsedVmPath->first);
+    for (const std::string& relative : {descriptor, Detail::deriveFlatName(descriptor)}) {
+        auto exists = Detail::datastoreFileExists(*transport, "/folder/" + urlEncode(relative) + "?" + query,
+                                                  soap->sessionCookie());
+        if (!exists) {
+            return std::move(exists).error();
+        }
+        if (exists.value()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 Result<VSphereFolderPutPrepResult> prepareFolderPutOverwrite(const ConnectParams& params, const VmLocator& vm,
                                                              const DiskSelector& disk)
 {

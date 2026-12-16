@@ -59,13 +59,17 @@ public:
     /// The data connection pins the thumbprint the lease reports, or verifies the chain when it reports none and
     /// `verifyTlsCertificate` is set.
     /// `session` must outlive the reader.
+    /// A standalone ESXi host may refuse ExportSnapshot (NotSupported; a vCenter exports the snapshot); with
+    /// `exportVmInstead` set -- a powered-off VM, whose current state is what the snapshot holds -- the VM
+    /// itself is exported then (ExportVm).
     /// Fails with `ErrorCode::IoError` when the lease fails, `ErrorCode::InvalidFormat` when it has no URL for
     /// the disk.
     ///
     static Result<std::unique_ptr<ExportStreamReader>> open(VimSession& session, const std::string& vcHost,
                                                             const MoRef& snapshot, const std::string& controllerSlot,
                                                             std::uint64_t capacityBytes, bool verifyTlsCertificate,
-                                                            const ExportTransportFactory& transportFactory = {});
+                                                            const ExportTransportFactory& transportFactory = {},
+                                                            const MoRef& exportVmInstead = {});
 
     /// Stops the download, then completes the lease when the whole stream was read and aborts it otherwise.
     ~ExportStreamReader();

@@ -99,6 +99,15 @@ struct VSphereFolderPutPrepResult {
 VSphereSoap::Result<VSphereFolderPutPrepResult> prepareFolderPutImport(
     const ConnectParams& params, const VSphereFolderPutPrepSpec& spec);
 
+/// Whether a disk named `fileName` (".vmdk" appended if missing) is already in the folder of VM `vm`: its
+/// descriptor or its flat extent ("<name>-flat.vmdk"). Either import path puts a new disk there under that
+/// name (the lease path moves it there at the attach), and refuses then; this asks before any data is sent.
+/// `ErrorCode::IoError` on connection/auth/transport failure.
+///
+/// One login per call.
+VSphereSoap::Result<bool> vmFolderFileExists(const ConnectParams& params, const VmLocator& vm,
+                                             const std::string& fileName);
+
 /// Gets an existing disk of a powered-off VM ready to be overwritten in place: the whole flat file is replaced by
 /// one `VSphereFolderPutBackend` PUT, and the disk keeps its device, descriptor and controller slot.
 /// The returned `flatPutUrl` is the disk's own flat file and `virtualSizeBytes` its capacity.
