@@ -58,6 +58,9 @@ public:
     VSphereClient(VSphereClient&&) = delete;
     VSphereClient& operator=(VSphereClient&&) = delete;
 
+    /// Whether the server logged in to is a vCenter (`about.apiType` "VirtualCenter"), not an ESXi host.
+    bool isVcenter() const noexcept;
+
     /// See the free function of the same name in VSphereVmNetworkInfo.hpp.
     Result<std::vector<VSphereNetworkAdapterInfo>> listVmNetworkAdapters(const VmLocator& vm);
     /// See the free function of the same name in VSphereVmNetworkInfo.hpp.

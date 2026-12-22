@@ -88,6 +88,9 @@ Result<std::unique_ptr<VimSession>> VimSession::open(SoapClient& soap, std::stri
                                                           std::move(ovfManager), std::move(fileManager),
                                                           std::move(virtualDiskManager), std::move(viewManager)));
 
+    session->m_vcenter =
+        std::string_view(serviceContent.child("about").child("apiType").text().as_string()) == "VirtualCenter";
+
     Error loginResult = session->login();
     if (!loginResult.ok()) {
         return loginResult;
