@@ -18,6 +18,7 @@ public:
     explicit Impl(const ConnectParams& params) : m_connection(params) {}
 
     Detail::ClientConnection m_connection;
+    bool m_vcenter = false;
 };
 
 VSphereClient::VSphereClient(std::unique_ptr<Impl> impl) noexcept : m_impl(std::move(impl)) {}
@@ -31,7 +32,13 @@ Result<std::unique_ptr<VSphereClient>> VSphereClient::open(const ConnectParams& 
     if (!connected) {
         return std::move(connected).error();
     }
+    impl->m_vcenter = connected.value()->session->isVcenter();
     return std::unique_ptr<VSphereClient>(new VSphereClient(std::move(impl)));
+}
+
+bool VSphereClient::isVcenter() const noexcept
+{
+    return m_impl->m_vcenter;
 }
 
 Result<std::vector<VSphereNetworkAdapterInfo>> VSphereClient::listVmNetworkAdapters(const VmLocator& vm)

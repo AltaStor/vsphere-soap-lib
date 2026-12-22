@@ -43,6 +43,8 @@ public:
     const MoRef& propertyCollector() const noexcept { return m_propertyCollector; }
     const MoRef& rootFolder() const noexcept { return m_rootFolder; }
     const MoRef& searchIndex() const noexcept { return m_searchIndex; }
+    /// Whether the server is a vCenter (`about.apiType` "VirtualCenter"), not an ESXi host.
+    bool isVcenter() const noexcept { return m_vcenter; }
     /// `ServiceContent.ovfManager`: present on every real ESXi/vCenter, but not treated as a hard
     /// `open()` precondition the way root folder/property collector/search index/session manager are,
     /// since only the HttpNfcLease import path needs it; empty if the server somehow omitted it, which
@@ -97,6 +99,7 @@ private:
     MoRef m_virtualDiskManager;
     MoRef m_viewManager;
     bool m_loggedIn = false;
+    bool m_vcenter = false;
 };
 
 } // namespace VSphereSoap::Vim
