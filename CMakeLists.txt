@@ -145,6 +145,7 @@ add_library(vsphere-soap STATIC
     src/VSphereFolderPutBackend.cpp
     src/VSphereFolderPutImport.cpp
     src/VSpherePlacement.cpp
+    src/VSphereDatastoreBrowse.cpp
     src/VmLookup.cpp
     src/VimConnection.cpp
     src/VSphereClient.cpp
