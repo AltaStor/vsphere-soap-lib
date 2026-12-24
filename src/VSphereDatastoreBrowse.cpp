@@ -75,6 +75,38 @@ Result<std::vector<std::string>> searchResultNames(VimSession& session, const Mo
     return names;
 }
 
+// The names of the folders right inside `datastorePath`, hidden ones too.
+Result<std::vector<std::string>> searchFolders(VimSession& session, const std::string& browser,
+                                               const std::string& datastorePath)
+{
+    pugi::xml_document request = makeVimRequest("SearchDatastore_Task", MoRef{"HostDatastoreBrowser", browser});
+    pugi::xml_node op = request.document_element();
+    // The query is a polymorphic FileQuery, given the XML Schema way.
+    op.append_attribute("xmlns:xsi") = "http://www.w3.org/2001/XMLSchema-instance";
+    op.append_child("datastorePath").text() = datastorePath.c_str();
+    pugi::xml_node spec = op.append_child("searchSpec");
+    spec.append_child("query").append_attribute("xsi:type") = "FolderFileQuery";
+    pugi::xml_node details = spec.append_child("details");
+    details.append_child("fileType").text() = true;
+    details.append_child("fileSize").text() = false;
+    details.append_child("modification").text() = false;
+    details.append_child("fileOwner").text() = false;
+    auto call = session.call(op);
+    if (!call) {
+        return std::move(call).error();
+    }
+    const MoRef task = parseMoRef(returnval(soapBodyContent(call.value())));
+    if (auto waited = Detail::waitForVimTask(session, task); !waited) {
+        return std::move(waited).error();
+    }
+    return searchResultNames(session, task);
+}
+
+std::string datastorePathOf(const std::string& store, const std::string& inner)
+{
+    return "[" + store + "]" + (inner.empty() ? std::string() : " " + inner);
+}
+
 bool byName(const DatastoreFolder& a, const DatastoreFolder& b)
 {
     return a.name < b.name;
@@ -155,34 +187,23 @@ Result<std::optional<std::vector<DatastoreFolder>>> listDatastoreFolders(const C
     if (browser.empty()) {
         return Error(ErrorCode::InvalidFormat, "datastore '" + storeName + "' has no datastore browser");
     }
-    const std::string datastorePath = "[" + storeName + "]" + (inner.empty() ? std::string() : " " + inner);
-
-    pugi::xml_document request = makeVimRequest("SearchDatastore_Task", MoRef{"HostDatastoreBrowser", browser});
-    pugi::xml_node op = request.document_element();
-    // The query is a polymorphic FileQuery, given the XML Schema way.
-    op.append_attribute("xmlns:xsi") = "http://www.w3.org/2001/XMLSchema-instance";
-    op.append_child("datastorePath").text() = datastorePath.c_str();
-    pugi::xml_node spec = op.append_child("searchSpec");
-    spec.append_child("query").append_attribute("xsi:type") = "FolderFileQuery";
-    pugi::xml_node details = spec.append_child("details");
-    details.append_child("fileType").text() = true;
-    details.append_child("fileSize").text() = false;
-    details.append_child("modification").text() = false;
-    details.append_child("fileOwner").text() = false;
-    auto call = session.call(op);
-    if (!call) {
-        return std::move(call).error();
-    }
-    const MoRef task = parseMoRef(returnval(soapBodyContent(call.value())));
-    auto waited = Detail::waitForVimTask(session, task);
-    if (!waited) {
-        if (notFound(waited.error())) {
+    const std::string datastorePath = datastorePathOf(storeName, inner);
+    auto names = searchFolders(session, browser, datastorePath);
+    if (!names) {
+        if (notFound(names.error())) {
             return std::optional<std::vector<DatastoreFolder>>();
         }
-        return std::move(waited).error();
-    }
-    auto names = searchResultNames(session, task);
-    if (!names) {
+        // vCenter refuses the path of a file as an incorrect searchSpec, where ESXi says it was not found. The
+        // folder above tells: when it can be listed and has no such folder, there is none.
+        if (!inner.empty()) {
+            const auto slash = inner.rfind('/');
+            const std::string above = slash == std::string::npos ? std::string() : inner.substr(0, slash);
+            const std::string name = slash == std::string::npos ? inner : inner.substr(slash + 1);
+            const auto siblings = searchFolders(session, browser, datastorePathOf(storeName, above));
+            if (siblings && std::find(siblings.value().begin(), siblings.value().end(), name) == siblings.value().end()) {
+                return std::optional<std::vector<DatastoreFolder>>();
+            }
+        }
         return std::move(names).error();
     }
     for (std::string& name : names.value()) {

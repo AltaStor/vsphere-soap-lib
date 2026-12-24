@@ -30,7 +30,7 @@ struct DatastoreFolder {
 ///   inside it, sorted by name, without hidden ones (a name that starts with '.').
 /// The folders come from one `HostDatastoreBrowser.SearchDatastore_Task` with a `FolderFileQuery`, so files are
 /// never listed.
-/// `std::nullopt` when the datastore or the folder does not exist.
+/// `std::nullopt` when the datastore or the folder does not exist, or `path` is a file.
 /// Works the same on vCenter and on a standalone ESXi host. On a vCenter with two datastores of one name in
 /// different datacenters, the first one the inventory returns is listed.
 /// Fails with `ErrorCode::InvalidArgument` when `path` names no datastore, `ErrorCode::IoError` on
