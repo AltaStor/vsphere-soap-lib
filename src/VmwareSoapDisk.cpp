@@ -772,6 +772,7 @@ Result<bool> VmwareSoapDisk::isZero(std::uint64_t offset, std::uint64_t length)
 const std::vector<DiskExtent>& VmwareSoapDisk::dataExtents() const noexcept { return m_impl->m_dataExtents; }
 const std::string& VmwareSoapDisk::changeId() const noexcept { return m_impl->m_changeId; }
 bool VmwareSoapDisk::exported() const noexcept { return m_impl->m_export != nullptr; }
+bool VmwareSoapDisk::holdsSnapshot() const noexcept { return m_impl->m_snapshotScope != nullptr; }
 bool VmwareSoapDisk::cbtActive() const noexcept { return m_impl->m_cbtActive; }
 const std::string& VmwareSoapDisk::cbtUnavailableReason() const noexcept { return m_impl->m_cbtUnavailableReason; }
 

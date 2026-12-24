@@ -208,6 +208,10 @@ public:
     /// True when the disk is read through an export lease, so reads must ascend.
     bool exported() const noexcept;
 
+    /// True while the VM has a snapshot that `open()` took for this disk. Every `open()` without a `snapshotMoref`
+    /// first removes one of the same name, so open no other disk of the VM until this one is destroyed.
+    bool holdsSnapshot() const noexcept;
+
     /// True when `open()` obtained a CBT allocated-block map for this disk.
     bool cbtActive() const noexcept;
 
