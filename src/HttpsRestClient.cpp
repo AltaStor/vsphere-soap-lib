@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <filesystem>
 #include <functional>
 #include <system_error>
@@ -56,6 +57,8 @@ std::string_view methodName(HttpMethod method)
         return "POST";
     case HttpMethod::Put:
         return "PUT";
+    case HttpMethod::Delete:
+        return "DELETE";
     }
     return "?";
 }
@@ -80,7 +83,7 @@ double elapsedMs(Clock::time_point start)
 // internal timeout wiring a second time without being able to verify it.
 //
 constexpr std::chrono::seconds kConnectTimeout{15};
-constexpr std::chrono::seconds kRequestTimeout{60};
+constexpr std::chrono::seconds kCertificateReadTimeout{5};
 
 http::verb toBeastVerb(HttpMethod method)
 {
@@ -91,6 +94,8 @@ http::verb toBeastVerb(HttpMethod method)
         return http::verb::post;
     case HttpMethod::Put:
         return http::verb::put;
+    case HttpMethod::Delete:
+        return http::verb::delete_;
     }
     return http::verb::get;
 }
@@ -109,12 +114,12 @@ std::string normalizeThumbprint(std::string_view in)
     return out;
 }
 
-// SHA-1 fingerprint of `cert`'s DER encoding, e.g. "AB:CD:EF:...".
-std::string sha1Fingerprint(X509* cert)
+// Fingerprint of `cert`'s DER encoding, e.g. "AB:CD:EF:...".
+std::string fingerprint(X509* cert, const EVP_MD* digestType)
 {
     unsigned char digest[EVP_MAX_MD_SIZE];
     unsigned int digestLen = 0;
-    if (X509_digest(cert, EVP_sha1(), digest, &digestLen) != 1) {
+    if (X509_digest(cert, digestType, digest, &digestLen) != 1) {
         return {};
     }
     std::string out;
@@ -128,6 +133,33 @@ std::string sha1Fingerprint(X509* cert)
         out += buf;
     }
     return out;
+}
+
+// `name` in RFC 2253 form, e.g. "CN=vcsa.example.com,O=VMware".
+std::string nameText(const X509_NAME* name)
+{
+    BIO* bio = BIO_new(BIO_s_mem());
+    if (bio == nullptr) {
+        return {};
+    }
+    X509_NAME_print_ex(bio, name, 0, XN_FLAG_RFC2253);
+    char* data = nullptr;
+    const long length = BIO_get_mem_data(bio, &data);
+    std::string out(data, static_cast<std::size_t>(length > 0 ? length : 0));
+    BIO_free(bio);
+    return out;
+}
+
+// `time` as UTC "YYYY-MM-DDThh:mm:ssZ"; empty if OpenSSL can't read it.
+std::string utcText(const ASN1_TIME* time)
+{
+    std::tm tm{};
+    if (ASN1_TIME_to_tm(time, &tm) != 1) {
+        return {};
+    }
+    char buf[32];
+    std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tm);
+    return buf;
 }
 
 #ifdef __linux__
@@ -198,7 +230,9 @@ std::string certificateProblem(const SSL* ssl)
     return result == X509_V_OK ? std::string() : X509_verify_cert_error_string(result);
 }
 
-asio::ssl::context makeSslContext(bool verifyChain)
+// `judgeChain` loads the trusted CAs also when the chain is not required to be trusted, so that
+// SSL_get_verify_result() tells whether it is.
+asio::ssl::context makeSslContext(bool verifyChain, bool judgeChain)
 {
     // Built and fully configured before any ssl::stream references it: an ssl::stream's underlying SSL*
     // is created from the context's state at stream-construction time, so verify_mode and trusted
@@ -207,7 +241,7 @@ asio::ssl::context makeSslContext(bool verifyChain)
     asio::ssl::context ctx(asio::ssl::context::tls_client); // TLS 1.2 or, where the server has it, 1.3
     SSL_CTX_set_min_proto_version(ctx.native_handle(), TLS1_2_VERSION);
     ctx.set_verify_mode(verifyChain ? asio::ssl::verify_peer : asio::ssl::verify_none);
-    if (verifyChain) {
+    if (verifyChain || judgeChain) {
         loadTrustedCertificates(ctx);
     }
     return ctx;
@@ -391,7 +425,10 @@ struct HttpsRestClient::Connection {
         keepAlive = staysOpen;
     }
 
-    explicit Connection(bool verifyChain) : sslCtx(makeSslContext(verifyChain)), stream(ioc, sslCtx) {}
+    Connection(bool verifyChain, bool judgeChain)
+        : sslCtx(makeSslContext(verifyChain, judgeChain)), stream(ioc, sslCtx)
+    {
+    }
 };
 
 HttpsRestClient::HttpsRestClient(const std::string& host, std::uint16_t port, bool verifyTlsCertificate)
@@ -410,20 +447,46 @@ HttpsRestClient::HttpsRestClient(const std::string& host, std::uint16_t port, bo
 // benefit; the peer sees an abrupt close either way, same as a crashed client.
 //
 HttpsRestClient::~HttpsRestClient() = default;
-Result<std::unique_ptr<HttpsRestClient::Connection>> HttpsRestClient::connect(const std::stop_token& stop) const
+
+Result<ServerCertificate> HttpsRestClient::readServerCertificate(const std::string& host, std::uint16_t port)
+{
+    const HttpsRestClient client(host, port, false);
+    auto conn = client.connect({}, true);
+    if (!conn) {
+        return std::move(conn).error();
+    }
+    SSL* ssl = conn.value()->stream.native_handle();
+    X509* cert = SSL_get_peer_certificate(ssl);
+    if (cert == nullptr) {
+        return Error(ErrorCode::IoError, host + " presented no TLS certificate");
+    }
+    ServerCertificate out;
+    out.thumbprint = fingerprint(cert, EVP_sha1());
+    out.subject = nameText(X509_get_subject_name(cert));
+    out.issuer = nameText(X509_get_issuer_name(cert));
+    out.notAfter = utcText(X509_get0_notAfter(cert));
+    out.problem = certificateProblem(ssl);
+    out.trusted = out.problem.empty();
+    X509_free(cert);
+    return out;
+}
+
+Result<std::unique_ptr<HttpsRestClient::Connection>> HttpsRestClient::connect(const std::stop_token& stop,
+                                                                              bool readOnly) const
 {
     const auto start = Clock::now();
+    const auto connectTimeout = readOnly ? kCertificateReadTimeout : kConnectTimeout;
     httpLogger()->debug("connecting to {}:{} (verifyTls={}, pinned={})", m_host, m_port, m_verifyTlsCertificate,
                      !m_pinnedThumbprint.empty());
     try {
         const bool verifyChain = m_verifyTlsCertificate && m_pinnedThumbprint.empty();
-        auto conn = std::make_unique<Connection>(verifyChain);
+        auto conn = std::make_unique<Connection>(verifyChain, readOnly);
 
         if (!SSL_set_tlsext_host_name(conn->stream.native_handle(), m_host.c_str())) {
             httpLogger()->warn("failed to set TLS SNI hostname for {}", m_host);
             return makeIoError(m_host, 0, "failed to set TLS SNI hostname");
         }
-        if (verifyChain && !expectHostName(conn->stream.native_handle(), m_host)) {
+        if ((verifyChain || readOnly) && !expectHostName(conn->stream.native_handle(), m_host)) {
             httpLogger()->warn("failed to set the expected TLS host name for {}", m_host);
             return makeIoError(m_host, 0, "failed to set the expected TLS host name");
         }
@@ -437,7 +500,7 @@ Result<std::unique_ptr<HttpsRestClient::Connection>> HttpsRestClient::connect(co
         }
         httpLogger()->trace("resolved {}:{} to {} endpoint(s)", m_host, m_port, std::distance(endpoints.begin(), endpoints.end()));
 
-        if (auto result = runBounded(*conn, kConnectTimeout, stop, "TCP connect", [&](auto handler) {
+        if (auto result = runBounded(*conn, connectTimeout, stop, "TCP connect", [&](auto handler) {
                 asio::async_connect(beast::get_lowest_layer(conn->stream), endpoints,
                                     [handler = std::move(handler)](const beast::error_code& ec, const tcp::endpoint&) {
                                         handler(ec);
@@ -451,7 +514,7 @@ Result<std::unique_ptr<HttpsRestClient::Connection>> HttpsRestClient::connect(co
             return makeIoError(m_host, 0, "connect: " + result.toString());
         }
 
-        if (auto result = runBounded(*conn, kConnectTimeout, stop, "TLS handshake", [&](auto handler) {
+        if (auto result = runBounded(*conn, connectTimeout, stop, "TLS handshake", [&](auto handler) {
                 conn->stream.async_handshake(asio::ssl::stream_base::client, std::move(handler));
             });
             !result.ok()) {
@@ -475,7 +538,8 @@ Result<std::unique_ptr<HttpsRestClient::Connection>> HttpsRestClient::connect(co
                                                       " presented no peer certificate");
             }
             // Compared in the pinned form, without separators.
-            const std::string actual = normalizeThumbprint(sha1Fingerprint(peerCert));
+            const std::string actual = normalizeThumbprint(
+                fingerprint(peerCert, m_pinnedThumbprint.size() == 64 ? EVP_sha256() : EVP_sha1()));
             X509_free(peerCert);
             if (actual != m_pinnedThumbprint) {
                 httpLogger()->warn("TLS thumbprint mismatch for {}: expected {}, got {}", m_host, m_pinnedThumbprint, actual);
@@ -502,13 +566,15 @@ Result<HttpResponse> HttpsRestClient::requestOnce(Connection& conn, HttpMethod m
     try {
         auto req = std::make_shared<http::request<http::span_body<const char>>>(toBeastVerb(method), target, 11);
         req->set(http::field::host, m_host);
-        req->set(http::field::user_agent, "vsphere-soap-lib");
+        req->set(http::field::user_agent, m_userAgent);
         for (const auto& header : headers) {
             req->set(header.name, header.value);
         }
-        if (!body.empty()) {
+        // A POST, PUT or DELETE without a body still says Content-Length: 0: some servers (http.sys) answer 411 to
+        // one that does not.
+        if (!body.empty() || method != HttpMethod::Get) {
             req->body() = {body.data(), body.size()}; // the caller's bytes, which outlive the request
-            req->prepare_payload();
+            req->content_length(body.size());
         }
 
         if (auto result = runBounded(conn, options.timeout, stop, "HTTPS write", [&](auto handler) {
@@ -650,7 +716,7 @@ Result<HttpResponse> HttpsRestClient::requestOnceFile(Connection& conn, const st
 
         auto req = std::make_shared<http::request<http::file_body>>(http::verb::put, target, 11, std::move(fileBody));
         req->set(http::field::host, m_host);
-        req->set(http::field::user_agent, "vsphere-soap-lib");
+        req->set(http::field::user_agent, m_userAgent);
         for (const auto& header : headers) {
             req->set(header.name, header.value);
         }
@@ -723,7 +789,7 @@ Result<HttpResponse> HttpsRestClient::requestOnceStream(Connection& conn, HttpMe
     try {
         http::request<http::buffer_body> req{toBeastVerb(method), target, 11};
         req.set(http::field::host, m_host);
-        req.set(http::field::user_agent, "vsphere-soap-lib");
+        req.set(http::field::user_agent, m_userAgent);
         for (const auto& header : headers) {
             req.set(header.name, header.value);
         }
@@ -883,11 +949,11 @@ Result<HttpResponse> HttpsRestClient::requestGetStream(const std::string& target
     try {
         http::request<http::empty_body> req(http::verb::get, target, 11);
         req.set(http::field::host, m_host);
-        req.set(http::field::user_agent, "vsphere-soap-lib");
+        req.set(http::field::user_agent, m_userAgent);
         for (const auto& header : headers) {
             req.set(header.name, header.value);
         }
-        if (auto result = runBounded(conn, kRequestTimeout, stop, "HTTPS write", [&](auto handler) {
+        if (auto result = runBounded(conn, RequestOptions{}.timeout, stop, "HTTPS write", [&](auto handler) {
                 http::async_write(conn.stream, req, [handler = std::move(handler)](const beast::error_code& ec,
                                                                                    std::size_t) { handler(ec); });
             });

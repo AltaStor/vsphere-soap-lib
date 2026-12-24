@@ -16,12 +16,14 @@
 # Targets:
 #
 #   VSphereSoap::vsphere-soap        the core: SOAP layer, export and import, Error/Result and the log hook
+#   VSphereSoap::vsphere-soap-https  the HTTPS client alone, with Error/Result and the log hook; part of the core
 #   VSphereSoap::vsphere-soap-disk   optional IDisk interface with adapters over the core disk classes
 #
 # Parameters:
 #
 #   VSPHERE_SOAP_BUILD_TESTS     ON | OFF   the unit tests (default: ON standalone, OFF from a tool)
 #   VSPHERE_SOAP_BUILD_EXAMPLES  ON | OFF   the vsphere-disk example tool (default: ON standalone)
+#   VSPHERE_SOAP_HTTPS_ONLY      ON | OFF   nothing but vsphere-soap-https, which needs no pugixml (default: OFF)
 #   VSPHERE_SOAP_BUILD_DISK      ON | OFF   the vsphere-soap-disk target (default: ON standalone)
 #   VSPHERE_SOAP_FETCH_DEPS      ON | OFF   fetch Boost, pugixml and GoogleTest when the system lacks them (ON)
 #   VSPHERE_SOAP_INSTALL         ON | OFF   install rules and the CMake package (default: ON standalone)
@@ -48,6 +50,7 @@ endif()
 option(VSPHERE_SOAP_BUILD_TESTS "Build vsphere-soap-lib's unit tests" ${VSPHERE_SOAP_STANDALONE})
 option(VSPHERE_SOAP_BUILD_EXAMPLES "Build the vsphere-disk example tool" ${VSPHERE_SOAP_STANDALONE})
 option(VSPHERE_SOAP_BUILD_DISK "Build the optional IDisk interface and its adapters" ${VSPHERE_SOAP_STANDALONE})
+option(VSPHERE_SOAP_HTTPS_ONLY "Build only the HTTPS client, without the SOAP layer and pugixml" OFF)
 option(VSPHERE_SOAP_FETCH_DEPS "Fetch Boost, pugixml and GoogleTest when they are not installed" ON)
 option(VSPHERE_SOAP_INSTALL "Install the library, its headers and the VSphereSoap CMake package" ${VSPHERE_SOAP_STANDALONE})
 
@@ -57,6 +60,25 @@ set(CMAKE_FIND_USE_SYSTEM_ENVIRONMENT_PATH OFF)
 include(FetchContent)
 include(GNUInstallDirs)
 
+# What both libraries are compiled with.
+function(_vsphere_soap_settings target)
+    if(WIN32)
+        # Winsock for Boost.Asio, crypt32 for OpenSSL's certificate store access.
+        target_link_libraries(${target} PUBLIC ws2_32 mswsock crypt32)
+        target_compile_definitions(${target} PRIVATE _WIN32_WINNT=0x0A00 WIN32_LEAN_AND_MEAN NOMINMAX)
+    endif()
+    if(MSVC)
+        target_compile_options(${target} PRIVATE /utf-8 /W3 /bigobj)
+    else()
+        target_compile_options(${target} PRIVATE -Wall -Wextra)
+        if(MINGW)
+            # Beast's templates overflow the default COFF section count.
+            target_compile_options(${target} PRIVATE -Wa,-mbig-obj)
+        endif()
+    endif()
+    set_target_properties(${target} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+endfunction()
+
 # --- Dependencies ----------------------------------------------------------------------------------------------
 #
 # OpenSSL, zlib and threads are expected from the system on every target.
@@ -65,7 +87,6 @@ include(GNUInstallDirs)
 
 find_package(Threads REQUIRED)
 find_package(OpenSSL REQUIRED)
-find_package(ZLIB REQUIRED)
 
 set(_vsphere_soap_fetched "")
 
@@ -96,6 +117,45 @@ else()
     message(FATAL_ERROR "vsphere-soap-lib: Boost 1.75+ not found and VSPHERE_SOAP_FETCH_DEPS is OFF")
 endif()
 
+# --- The HTTPS client ------------------------------------------------------------------------------------------
+#
+# A target of its own, so a tool that talks to other HTTPS servers as well needs no second client.
+
+add_library(vsphere-soap-https STATIC
+    src/Error.cpp
+    src/Log.cpp
+    src/HttpsRestClient.cpp
+)
+add_library(VSphereSoap::vsphere-soap-https ALIAS vsphere-soap-https)
+target_include_directories(vsphere-soap-https
+    PUBLIC
+        "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+        "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>"
+    PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+)
+# Boost is header-only for this library and is needed to compile its sources, never by a consumer:
+# BUILD_INTERFACE keeps it out of the installed package's link interface.
+target_link_libraries(vsphere-soap-https
+    PRIVATE
+        "$<BUILD_INTERFACE:${_vsphere_soap_boost_targets}>"
+    PUBLIC
+        OpenSSL::SSL
+        OpenSSL::Crypto
+        Threads::Threads
+)
+target_compile_features(vsphere-soap-https PUBLIC cxx_std_20)
+_vsphere_soap_settings(vsphere-soap-https)
+
+if(VSPHERE_SOAP_HTTPS_ONLY)
+    message(STATUS "vsphere-soap-lib ${PROJECT_VERSION}: the HTTPS client only")
+    return()
+endif()
+
+# --- pugixml ---------------------------------------------------------------------------------------------------
+
+find_package(ZLIB REQUIRED)
+
 find_package(pugixml 1.11 QUIET)
 if(NOT TARGET pugixml::pugixml)
     if(NOT VSPHERE_SOAP_FETCH_DEPS)
@@ -119,9 +179,6 @@ endif()
 # --- The library -----------------------------------------------------------------------------------------------
 
 add_library(vsphere-soap STATIC
-    src/Error.cpp
-    src/Log.cpp
-    src/HttpsRestClient.cpp
     src/SoapClient.cpp
     src/VimTypes.cpp
     src/VimSession.cpp
@@ -161,12 +218,11 @@ target_include_directories(vsphere-soap
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
 
-# Boost is header-only for this library and is needed to compile its sources, never by a consumer:
-# BUILD_INTERFACE keeps it out of the installed package's link interface.
 target_link_libraries(vsphere-soap
     PRIVATE
         "$<BUILD_INTERFACE:${_vsphere_soap_boost_targets}>"
     PUBLIC
+        vsphere-soap-https
         pugixml::pugixml
         OpenSSL::SSL
         OpenSSL::Crypto
@@ -174,28 +230,8 @@ target_link_libraries(vsphere-soap
         Threads::Threads
 )
 
-if(WIN32)
-    # Winsock for Boost.Asio, crypt32 for OpenSSL's certificate store access.
-    target_link_libraries(vsphere-soap PUBLIC ws2_32 mswsock crypt32)
-    target_compile_definitions(vsphere-soap PRIVATE _WIN32_WINNT=0x0A00 WIN32_LEAN_AND_MEAN NOMINMAX)
-endif()
-
 target_compile_features(vsphere-soap PUBLIC cxx_std_20)
-
-if(MSVC)
-    target_compile_options(vsphere-soap PRIVATE /utf-8 /W3 /bigobj)
-else()
-    target_compile_options(vsphere-soap PRIVATE -Wall -Wextra)
-    if(MINGW)
-        # Beast's templates overflow the default COFF section count.
-        target_compile_options(vsphere-soap PRIVATE -Wa,-mbig-obj)
-    endif()
-endif()
-
-set_target_properties(vsphere-soap PROPERTIES
-    OUTPUT_NAME vsphere-soap
-    POSITION_INDEPENDENT_CODE ON
-)
+_vsphere_soap_settings(vsphere-soap)
 
 # --- The optional IDisk interface ------------------------------------------------------------------------------
 #
@@ -243,7 +279,7 @@ if(VSPHERE_SOAP_INSTALL)
     else()
         include(CMakePackageConfigHelpers)
 
-        install(TARGETS vsphere-soap ${_vsphere_soap_install_targets} EXPORT VSphereSoapTargets
+        install(TARGETS vsphere-soap vsphere-soap-https ${_vsphere_soap_install_targets} EXPORT VSphereSoapTargets
             ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
         )
         if(VSPHERE_SOAP_BUILD_DISK)

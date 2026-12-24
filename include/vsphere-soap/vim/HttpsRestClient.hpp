@@ -7,7 +7,8 @@
 
 // Minimal synchronous HTTPS client behind every network call this library makes: SOAP envelopes to /sdk,
 // ranged datastore GETs, and the long streaming PUT/POST uploads.
-// Not a public header.
+// It has no part in the vSphere API itself, so a tool can use it for other HTTPS servers too: the target
+// VSphereSoap::vsphere-soap-https holds it alone.
 // Built on Boost.Beast/Boost.Asio so the same code works on Linux, Windows and macOS.
 
 #include <chrono>
@@ -20,6 +21,7 @@
 #include <stop_token>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "vsphere-soap/Result.hpp"
@@ -30,6 +32,7 @@ enum class HttpMethod {
     Get,
     Post,
     Put,
+    Delete,
 };
 
 /// Pulled repeatedly by `requestPutStream` to fill the request body as it goes out over the wire: no
@@ -60,6 +63,16 @@ struct HttpResponse {
     /// May contain multiple entries with the same name (e.g. multiple `Set-Cookie` headers).
     ///
     std::vector<HttpHeader> headers;
+};
+
+/// The certificate a TLS server presents, read whether or not it is trusted.
+struct ServerCertificate {
+    std::string thumbprint; ///< SHA-1 of its DER encoding, "AB:CD:...", the form a pinned thumbprint takes.
+    std::string subject;    ///< e.g. "CN=vcsa.example.com"
+    std::string issuer;
+    std::string notAfter;   ///< UTC, e.g. "2036-11-05T13:11:53Z"
+    bool trusted = false;   ///< The system's CA store accepts its chain, and it names the host connected to.
+    std::string problem;    ///< Why it is not trusted, e.g. "hostname mismatch"; empty when it is.
 };
 
 /// Reuses one HTTP/1.1 keep-alive connection across calls to the same `HttpsRestClient` instance
@@ -98,6 +111,7 @@ public:
     /// Takes effect regardless of `verifyTlsCertificate` (chain verification is skipped whenever
     /// a thumbprint is pinned, since the two are alternative trust mechanisms, not additive ones).
     /// Fails with `ErrorCode::IoError` if the peer's fingerprint doesn't match.
+    /// A pin of 64 hex digits is a SHA-256 fingerprint instead.
     ///
     HttpsRestClient(const std::string& host, std::uint16_t port, bool verifyTlsCertificate, const std::string& pinnedThumbprint);
 
@@ -110,6 +124,13 @@ public:
     HttpsRestClient& operator=(const HttpsRestClient&) = delete;
     HttpsRestClient(HttpsRestClient&&) = delete;
     HttpsRestClient& operator=(HttpsRestClient&&) = delete;
+
+    /// Connects to `host:port` without trusting it and returns the certificate it presents.
+    /// Fails with `ErrorCode::IoError` like `request()` does, sooner: a server is given 5 s to take the connection.
+    static Result<ServerCertificate> readServerCertificate(const std::string& host, std::uint16_t port);
+
+    /// What the requests say as `User-Agent`, "vsphere-soap-lib" unless set.
+    void setUserAgent(std::string userAgent) { m_userAgent = std::move(userAgent); }
 
     /// The token that ends every request below that is given none of its own.
     /// The connection of a request that was ended is closed; the next one opens another.
@@ -193,7 +214,8 @@ private:
 
     /// Establishes a fresh TCP+TLS connection (DNS resolve, connect, handshake, and thumbprint check if
     /// pinned).
-    Result<std::unique_ptr<Connection>> connect(const std::stop_token& stop) const;
+    /// `readOnly` is for reading a certificate: it is looked at, not required to be trusted, within a shorter time.
+    Result<std::unique_ptr<Connection>> connect(const std::stop_token& stop, bool readOnly = false) const;
 
     /// Leaves m_connection open for the next request: the one there, unless the server has closed it, or a new one.
     Error readyConnection(bool repeatable, const std::stop_token& stop) const;
@@ -225,6 +247,7 @@ private:
     std::uint16_t m_port;
     bool m_verifyTlsCertificate;
     std::string m_pinnedThumbprint;
+    std::string m_userAgent{"vsphere-soap-lib"};
     /// Lazily established; reused across request() calls.
     mutable std::unique_ptr<Connection> m_connection;
     std::stop_token m_stopToken;

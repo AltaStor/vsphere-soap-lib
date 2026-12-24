@@ -211,5 +211,50 @@ TEST_F(HttpsClientTest, AStopEndsAStreamedDownload)
     EXPECT_LT(Clock::now() - started, 1500ms);
 }
 
+TEST_F(HttpsClientTest, ARequestWithoutABodySaysSoUnlessItIsAGet)
+{
+    HttpsRestClient& client = start({answerAll});
+    client.setUserAgent("a-tool");
+    for (const HttpMethod method : {HttpMethod::Get, HttpMethod::Post, HttpMethod::Put, HttpMethod::Delete}) {
+        auto answer = client.request(method, "/item", {});
+        ASSERT_TRUE(answer) << answer.error().toString();
+    }
+    const auto requests = server().requests();
+    ASSERT_EQ(requests.size(), 4u);
+    EXPECT_EQ(requests[0].rfind("GET /item ", 0), 0u);
+    EXPECT_EQ(requests[0].find("Content-Length"), std::string::npos);
+    EXPECT_EQ(requests[3].rfind("DELETE /item ", 0), 0u);
+    for (std::size_t i = 1; i < requests.size(); ++i) {
+        EXPECT_NE(requests[i].find("Content-Length: 0\r\n"), std::string::npos) << requests[i];
+    }
+    EXPECT_NE(requests[0].find("User-Agent: a-tool\r\n"), std::string::npos) << requests[0];
+}
+
+TEST_F(HttpsClientTest, TheCertificateOfAnUntrustedServerCanBeReadAndPinned)
+{
+    start({[](TlsTestServer::Connection&) {}, [](TlsTestServer::Connection&) {}, answerAll});
+    auto read = HttpsRestClient::readServerCertificate("127.0.0.1", server().port());
+    ASSERT_TRUE(read) << read.error().toString();
+    EXPECT_EQ(read.value().subject, "CN=localhost");
+    EXPECT_EQ(read.value().issuer, "CN=localhost");
+    EXPECT_EQ(read.value().thumbprint.size(), 59u);
+    EXPECT_EQ(read.value().notAfter.size(), 20u);
+    EXPECT_FALSE(read.value().trusted);
+    EXPECT_FALSE(read.value().problem.empty());
+
+    // 64 hex digits are taken as a SHA-256 fingerprint: the message shows what the server's is.
+    HttpsRestClient wrong("127.0.0.1", server().port(), false, std::string(64, 'A'));
+    auto refused = wrong.request(HttpMethod::Get, "/", {});
+    ASSERT_FALSE(refused);
+    const std::string message = refused.error().message();
+    const auto got = message.rfind(' ');
+    ASSERT_NE(got, std::string::npos);
+    ASSERT_EQ(message.substr(got + 1).size(), 64u) << message;
+
+    HttpsRestClient right("127.0.0.1", server().port(), false, message.substr(got + 1));
+    auto answer = right.request(HttpMethod::Get, "/", {});
+    EXPECT_TRUE(answer) << answer.error().toString();
+}
+
 } // namespace
 } // namespace VSphereSoap

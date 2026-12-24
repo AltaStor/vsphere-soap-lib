@@ -161,6 +161,7 @@ apt install libssl-dev zlib1g-dev libboost-dev libpugixml-dev libgtest-dev qemu-
 |---|---|---|---|
 | `VSPHERE_SOAP_BUILD_TESTS` | `ON`, `OFF` | `ON` standalone, `OFF` from a tool | The unit tests. |
 | `VSPHERE_SOAP_BUILD_EXAMPLES` | `ON`, `OFF` | `ON` standalone, `OFF` from a tool | `vsphere-disk`. |
+| `VSPHERE_SOAP_HTTPS_ONLY` | `ON`, `OFF` | `OFF` | Only the `vsphere-soap-https` target: no SOAP layer, no pugixml, no zlib. |
 | `VSPHERE_SOAP_BUILD_DISK` | `ON`, `OFF` | `ON` standalone, `OFF` from a tool | The optional `vsphere-soap-disk` target with `IDisk` and `DiskAdapter`. |
 | `VSPHERE_SOAP_FETCH_DEPS` | `ON`, `OFF` | `ON` | Fetch Boost, pugixml and GoogleTest when missing; `OFF` makes a missing one an error. |
 | `VSPHERE_SOAP_INSTALL` | `ON`, `OFF` | `ON` standalone | Install rules and the `VSphereSoap` CMake package. Skipped when pugixml was fetched, since the package would then name a dependency its consumer cannot find. |
@@ -187,9 +188,10 @@ Headers are always included with their directory, `#include <vsphere-soap/Vmware
 | Target | Contents |
 |---|---|
 | `VSphereSoap::vsphere-soap` | The core: export, import, VM queries, the `vim/` SOAP layer, `Result`/`Error` and the log sink. |
+| `VSphereSoap::vsphere-soap-https` | The HTTPS client alone, with `Error`/`Result` and the log hook, for a tool that talks to other HTTPS servers as well. The core links it. |
 | `VSphereSoap::vsphere-soap-disk` | Optional: `VSphereSoap::Disk::IDisk` and `DiskAdapter`, which turns any core disk class into an `IDisk`. |
 
-Both are static libraries; OpenSSL, zlib and pugixml come along in the core's link interface.
+All are static libraries; OpenSSL, zlib and pugixml come along in the core's link interface.
 
 ## Using it with a tool's own types
 
