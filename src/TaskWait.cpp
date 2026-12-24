@@ -133,9 +133,9 @@ Result<MoRef> waitForVimTask(VimSession& session, const MoRef& task, const TaskW
             if (percent != info.percent) {
                 percent = info.percent;
                 lastProgress = now;
-                if (const auto& tell = session.taskProgress(); tell && !stopping) {
-                    tell(info.operation, info.percent);
-                }
+            }
+            if (const auto& tell = session.taskProgress(); tell && !stopping) {
+                tell(info.operation, info.percent);
             }
             if (stopping && !cancelAsked && info.cancelable) {
                 cancelAsked = true;

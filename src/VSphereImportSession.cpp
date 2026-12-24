@@ -130,6 +130,7 @@ Result<std::unique_ptr<VSphereImportSession>> VSphereImportSession::begin(const 
     }
     impl->m_session = std::move(sessionResult).value();
     impl->m_session->setStopToken(params.stopToken);
+    impl->m_session->setTaskProgress(params.onTaskProgress);
 
     auto leaseResult = Detail::HttpNfcLeaseSession::begin(*impl->m_session, toInternalSpec(spec));
     if (!leaseResult) {

@@ -98,7 +98,8 @@ struct ConnectParams {
     std::stop_token stopToken;
 
     /// Told what the task being waited for does, e.g. "VirtualDiskManager.eagerZeroVirtualDisk", and its
-    /// percentage, each time that changes. Called on the thread that made the call.
+    /// percentage, every few seconds; the same one again while it does not change, and 0 from a task that
+    /// reports none. Called on the thread that made the call.
     std::function<void(const std::string& operation, int percent)> onTaskProgress;
 
     /// Told of a snapshot `VmwareSoapDisk` took to read a disk and could not remove, which otherwise is only logged:

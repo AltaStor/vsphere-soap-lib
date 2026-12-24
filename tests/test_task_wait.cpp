@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "DiskAttach.hpp"
+#include "HttpNfcLeaseSession.hpp"
 #include "SnapshotScope.hpp"
 #include "TaskWait.hpp"
 #include "fake_http_transport.hpp"
@@ -123,7 +124,7 @@ TEST_F(TaskWaitTest, ATaskThatMakesProgressIsWaitedForAndReported)
     auto done = Detail::waitForVimTask(*m_session, m_task, limits);
     ASSERT_TRUE(done) << done.error().toString();
     const std::string zeroing = "VirtualDiskManager.eagerZeroVirtualDisk";
-    EXPECT_EQ(told, (std::vector<std::pair<std::string, int>>{{zeroing, 0}, {zeroing, 10}, {zeroing, 40}}));
+    EXPECT_EQ(told, (std::vector<std::pair<std::string, int>>{{zeroing, 0}, {zeroing, 10}, {zeroing, 10}, {zeroing, 40}}));
 }
 
 TEST_F(TaskWaitTest, ATaskWithoutProgressIsGivenUp)
@@ -176,6 +177,42 @@ TEST_F(TaskWaitTest, ALostConnectionIsAskedAgainForAWhile)
     ASSERT_FALSE(lost);
     EXPECT_EQ(lost.error().code(), ErrorCode::IoError);
     EXPECT_GE(count("RetrievePropertiesEx"), 2);
+}
+
+HttpResponse initializing(int percent)
+{
+    return properties({{"state", "initializing"}, {"initializeProgress", std::to_string(percent)}});
+}
+
+TEST_F(TaskWaitTest, ALeaseIsWaitedForWhileItsDisksAreCreated)
+{
+    const MoRef lease{"HttpNfcLease", "lease-1"};
+    for (const int percent : {0, 30, 60, 90}) {
+        poll(initializing(percent));
+    }
+    poll(properties({{"state", "ready"}, {"info", "<leaseTimeout>300</leaseTimeout>"}}));
+    std::vector<int> told;
+    m_session->setTaskProgress([&told](const std::string& what, int percent) {
+        EXPECT_EQ(what, "HttpNfcLease.initialize");
+        told.push_back(percent);
+    });
+    TaskWaitLimits limits;
+    limits.withoutProgress = 2500ms; // the waits add up to more
+    pugi::xml_document storage;
+    auto ready = Detail::waitForLeaseReady(*m_session, lease, storage, limits);
+    ASSERT_TRUE(ready) << ready.error().toString();
+    EXPECT_EQ(told, (std::vector<int>{0, 30, 60, 90}));
+}
+
+TEST_F(TaskWaitTest, ALeaseWithoutProgressIsGivenUp)
+{
+    poll(initializing(40));
+    TaskWaitLimits limits;
+    limits.withoutProgress = 600ms;
+    pugi::xml_document storage;
+    auto stuck = Detail::waitForLeaseReady(*m_session, MoRef{"HttpNfcLease", "lease-1"}, storage, limits);
+    ASSERT_FALSE(stuck);
+    EXPECT_NE(stuck.error().message().find("no progress (40%)"), std::string::npos) << stuck.error().message();
 }
 
 TEST_F(TaskWaitTest, ASnapshotIsRemovedAfterAStopAndOneThatStaysIsNamed)

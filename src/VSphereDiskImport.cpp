@@ -211,7 +211,8 @@ Error Detail::eagerZeroAllDisks(Detail::ClientConnection& connection, const Deta
     }
 
     for (const auto& disk : vmInfoResult.value().disks) {
-        if (auto zeroed = Detail::eagerZeroVirtualDisk(*session, disk.rawFileName, datacenterResult.value());
+        if (auto zeroed = Detail::eagerZeroVirtualDisk(*session, disk.rawFileName, datacenterResult.value(),
+                                                       disk.capacityBytes);
             !zeroed.ok()) {
             return Error(zeroed.code(),
                          "failed to eager-zero disk '" + disk.rawFileName + "': " + zeroed.message());

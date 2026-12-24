@@ -328,9 +328,13 @@ std::string substituteHostPlaceholder(const std::string& url, const std::string&
 /// `SnapshotScope::waitForTask`'s polling shape, adapted for `HttpNfcLease.state`/`info` instead of
 /// `Task.info.state`/`info.result`: see that function's own comments for the retry/backoff reasoning,
 /// which applies identically here.
-Result<pugi::xml_node> waitForLeaseReady(VimSession& session, const MoRef& lease, pugi::xml_document& storage)
+Result<pugi::xml_node> waitForLeaseReady(VimSession& session, const MoRef& lease, pugi::xml_document& storage,
+                                         const TaskWaitLimits& limits)
 {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(5);
+    using Clock = std::chrono::steady_clock;
+    auto lastAnswer = Clock::now();
+    auto lastProgress = lastAnswer;
+    std::optional<int> percent;
     auto backoff = std::chrono::milliseconds(250);
     constexpr auto kMaxBackoff = std::chrono::milliseconds(5000);
 
@@ -344,27 +348,45 @@ Result<pugi::xml_node> waitForLeaseReady(VimSession& session, const MoRef& lease
         propSet.append_child("pathSet").text() = "state";
         propSet.append_child("pathSet").text() = "info";
         propSet.append_child("pathSet").text() = "error";
+        propSet.append_child("pathSet").text() = "initializeProgress";
         pugi::xml_node objectSet = specSet.append_child("objectSet");
         pugi::xml_node obj = objectSet.append_child("obj");
         obj.append_attribute("type") = lease.type.c_str();
         obj.text() = lease.value.c_str();
         op.append_child("options");
 
-        auto callResult = session.call(op);
+        SoapFaultInfo fault;
+        auto callResult = session.call(op, &fault);
+        const auto now = Clock::now();
         if (!callResult) {
-            return std::move(callResult).error();
+            const bool refused = !fault.typeName.empty() || !fault.faultString.empty();
+            if (refused || callResult.error().code() != ErrorCode::IoError ||
+                now - lastAnswer >= limits.withoutAnswer) {
+                return std::move(callResult).error();
+            }
+            logger()->warn("asking about HttpNfcLease {} failed ({}); asking again", lease.value,
+                           callResult.error().toString());
+            if (!sleepUnlessStopped(backoff, session.stopToken())) {
+                return Error(ErrorCode::Cancelled, "stopped while waiting for HttpNfcLease " + lease.value);
+            }
+            backoff = std::min(backoff * 2, kMaxBackoff);
+            continue;
         }
+        lastAnswer = now;
 
         const pugi::xml_node objectContent = returnval(soapBodyContent(callResult.value())).child("objects");
         std::string state;
         pugi::xml_node info;
         std::string errorMessage;
+        int initialized = 0;
         for (pugi::xml_node prop = objectContent.child("propSet"); prop; prop = prop.next_sibling("propSet")) {
             const std::string name = prop.child("name").text().as_string();
             if (name == "state") {
                 state = prop.child("val").text().as_string();
             } else if (name == "info") {
                 info = prop.child("val");
+            } else if (name == "initializeProgress") {
+                initialized = prop.child("val").text().as_int();
             } else if (name == "error") {
                 if (const pugi::xml_node msg = prop.child("val").child("localizedMessage")) {
                     errorMessage = msg.text().as_string();
@@ -390,8 +412,19 @@ Result<pugi::xml_node> waitForLeaseReady(VimSession& session, const MoRef& lease
                          "HttpNfcLease failed: " + (errorMessage.empty() ? "unknown error" : errorMessage));
         }
 
-        if (std::chrono::steady_clock::now() >= deadline) {
-            return Error(ErrorCode::IoError, "HttpNfcLease " + lease.value + " timed out waiting to become ready");
+        if (percent != initialized) {
+            percent = initialized;
+            logger()->debug("HttpNfcLease {} is being made ready: {}%", lease.value, initialized);
+            lastProgress = now;
+        }
+        if (const auto& tell = session.taskProgress()) {
+            tell("HttpNfcLease.initialize", initialized);
+        }
+        if (now - lastProgress >= limits.withoutProgress) {
+            return Error(ErrorCode::IoError, "HttpNfcLease " + lease.value + " is not ready and has made no progress (" +
+                                                 std::to_string(initialized) + "%) for " +
+                                                 std::to_string(std::chrono::duration_cast<std::chrono::minutes>(
+                                                                    limits.withoutProgress).count()) + " min");
         }
         if (!sleepUnlessStopped(backoff, session.stopToken())) {
             return Error(ErrorCode::Cancelled, "stopped while waiting for HttpNfcLease " + lease.value);
@@ -601,13 +634,20 @@ Result<std::unique_ptr<HttpNfcLeaseSession>> HttpNfcLeaseSession::begin(VimSessi
     // in a lambda so every early return can funnel through one abort-then-propagate path instead of
     // repeating it at each call site.
     auto fail = [&](Error err) -> Result<std::unique_ptr<HttpNfcLeaseSession>> {
+        const VimSession::IgnoreStop aborting(session); // the server keeps a VM whose lease nobody aborts
         pugi::xml_document abortRequest = makeVimRequest("HttpNfcLeaseAbort", lease);
-        (void)session.call(abortRequest.document_element());
+        if (auto aborted = session.call(abortRequest.document_element()); !aborted) {
+            logger()->warn("aborting HttpNfcLease {} failed: {}", lease.value, aborted.error().toString());
+        }
         return err;
     };
 
     pugi::xml_document infoStorage;
-    auto infoResult = waitForLeaseReady(session, lease, infoStorage);
+    std::uint64_t capacity = 0;
+    for (const ImportDiskSpec& disk : spec.disks) {
+        capacity += disk.capacityBytes;
+    }
+    auto infoResult = waitForLeaseReady(session, lease, infoStorage, TaskWaitLimits::forDiskWork(capacity));
     if (!infoResult) {
         return fail(std::move(infoResult).error());
     }

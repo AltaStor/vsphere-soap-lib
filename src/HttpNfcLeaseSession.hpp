@@ -18,6 +18,7 @@
 #include <thread>
 #include <vector>
 
+#include "TaskWait.hpp"
 #include "vsphere-soap/vim/VimTypes.hpp"
 #include "vsphere-soap/Result.hpp"
 
@@ -169,8 +170,13 @@ struct LeaseDeviceUrl {
 std::string substituteHostPlaceholder(const std::string& url, const std::string& realHost);
 
 /// Polls `lease` until it is ready and returns its `HttpNfcLeaseInfo`, copied into `storage`.
-/// Fails with `ErrorCode::IoError` when the lease reports an error or is not ready within five minutes.
-Result<pugi::xml_node> waitForLeaseReady(VimSession& session, const MoRef& lease, pugi::xml_document& storage);
+/// An import's lease is not ready before the server has created the disks, and writing the zeros of an
+/// eager-zeroed one takes as long as the disk is large: it is waited for while it makes progress (see
+/// `TaskWaitLimits`), and `session.taskProgress()` is told its percentage as "HttpNfcLease.initialize".
+/// Fails with `ErrorCode::IoError` when the lease reports an error or a limit is reached, with
+/// `ErrorCode::Cancelled` on a stop. The lease is the caller's to abort.
+Result<pugi::xml_node> waitForLeaseReady(VimSession& session, const MoRef& lease, pugi::xml_document& storage,
+                                         const TaskWaitLimits& limits = {});
 
 /// RAII owner of one `HttpNfcLease`: `begin()` builds the OVF descriptor, calls `CreateImportSpec` then
 /// `ImportVApp`, and polls (`RetrievePropertiesEx` on the lease, mirroring

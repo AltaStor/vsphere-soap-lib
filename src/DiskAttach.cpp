@@ -645,7 +645,8 @@ Error makeDatastoreDirectory(VimSession& session, const std::string& name, const
     return {}; // synchronous: no task to wait for, see this function's own doc comment.
 }
 
-Error eagerZeroVirtualDisk(VimSession& session, const std::string& name, const MoRef& datacenter)
+Error eagerZeroVirtualDisk(VimSession& session, const std::string& name, const MoRef& datacenter,
+                           std::uint64_t capacityBytes)
 {
     logger()->info("eager-zeroing {} (forcing physical zero-fill to match the requested eagerZeroedThick "
                     "provisioning)", name);
@@ -681,7 +682,7 @@ Error eagerZeroVirtualDisk(VimSession& session, const std::string& name, const M
             if (task.empty()) {
                 return Error(ErrorCode::InvalidFormat, "EagerZeroVirtualDisk_Task response missing task MoRef");
             }
-            Result<MoRef> waited = waitForVimTask(session, task, TaskWaitLimits::forDiskWork());
+            Result<MoRef> waited = waitForVimTask(session, task, TaskWaitLimits::forDiskWork(capacityBytes));
             if (!waited) {
                 return std::move(waited).error();
             }
@@ -832,7 +833,8 @@ Result<DiskAttachResult> moveAndAttach(VimSession& session, const DiskAttachSpec
                              " but its datacenter could not be resolved to force eager-zeroing before it's moved: " +
                              placeholderDc.error().message());
         }
-        if (auto zeroed = eagerZeroVirtualDisk(session, uploadedDisk.rawFileName, placeholderDc.value());
+        if (auto zeroed = eagerZeroVirtualDisk(session, uploadedDisk.rawFileName, placeholderDc.value(),
+                                               uploadedDisk.capacityBytes);
             !zeroed.ok()) {
             return Error(zeroed.code(), "disk detached from placeholder VM " + spec.placeholderVm.value +
                                                   " but forcing it eager-zeroed (before moving it) failed: " +
@@ -1034,7 +1036,8 @@ Result<DiskAttachResult> attachDiskFile(VimSession& session, const MoRef& target
                                                   "eager-zeroing before attaching it: " +
                                                   datacenter.error().message());
         }
-        if (auto zeroed = eagerZeroVirtualDisk(session, datastorePath, datacenter.value()); !zeroed.ok()) {
+        if (auto zeroed = eagerZeroVirtualDisk(session, datastorePath, datacenter.value(), capacityBytes);
+            !zeroed.ok()) {
             return Error(ErrorCode::IoError, "disk file is at " + datastorePath +
                                                   " but forcing it eager-zeroed (before attaching it) failed: " +
                                                   zeroed.message());

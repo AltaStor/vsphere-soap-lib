@@ -104,8 +104,9 @@ vsphere-disk import --host vc01 --user administrator@vsphere.local --in web-01.r
 `ErrorCode::Cancelled`. A running vSphere task is cancelled when the server allows it and waited for in either case,
 and what undoes something (removing a snapshot, a VM or an upload) is carried out in spite of the stop.
 `onTaskProgress` is told the percentage of each task waited for, and `onSnapshotLeft` of a snapshot that could not be
-removed. A request fails when no data has moved for its timeout, however long it takes in all, and one that may have
-changed something on the server is never sent twice.
+removed. Waiting for a new disk grows with its size: the server writes the zeros of an eager-zeroed one before the
+upload can start, and reports 0% until it is finished. A request fails when no data has moved for its timeout, however
+long it takes in all, and one that may have changed something on the server is never sent twice.
 
 ## Things that will bite you
 

@@ -87,7 +87,7 @@ public:
     const std::stop_token& stopToken() const noexcept { return m_soap.stopToken(); }
 
     /// Told the state of every vSphere task waited for: what it does, e.g.
-    /// "VirtualDiskManager.eagerZeroVirtualDisk", and its percentage, each time that changes.
+    /// "VirtualDiskManager.eagerZeroVirtualDisk", and its percentage, every few seconds.
     using TaskProgress = std::function<void(const std::string& operation, int percent)>;
     void setTaskProgress(TaskProgress progress) { m_taskProgress = std::move(progress); }
     const TaskProgress& taskProgress() const noexcept { return m_taskProgress; }

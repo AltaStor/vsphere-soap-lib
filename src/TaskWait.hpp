@@ -10,6 +10,7 @@
 // grow a third near-identical copy of the same RetrievePropertiesEx polling loop.
 
 #include <chrono>
+#include <cstdint>
 
 #include "vsphere-soap/vim/VimSession.hpp"
 #include "vsphere-soap/vim/VimTypes.hpp"
@@ -30,18 +31,20 @@ struct TaskWaitLimits {
     std::chrono::milliseconds withoutAnswer{std::chrono::minutes(2)};
 
     /// For a task whose work grows with a disk: zeroing it, moving it, merging a snapshot into it. One percent of a
-    /// large disk on slow storage takes many minutes, and some of these tasks report no percentage at all.
-    static TaskWaitLimits forDiskWork()
+    /// large disk on slow storage takes many minutes, and some of these tasks report no percentage at all: vCenter
+    /// leaves a new eager-zeroed disk at 0% until it is finished. So `bytes`, the size of the disk where it is known,
+    /// adds the time that writing it takes at 25 MiB/s.
+    static TaskWaitLimits forDiskWork(std::uint64_t bytes = 0)
     {
         TaskWaitLimits limits;
-        limits.withoutProgress = std::chrono::minutes(60);
+        limits.withoutProgress = std::chrono::minutes(60) + std::chrono::seconds(bytes / (25ull << 20));
         return limits;
     }
 };
 
 /// Polls `Task.info` via the property collector with capped exponential backoff (250ms -> 5s) until its state
 /// leaves "queued"/"running", for as long as the task makes progress (see `TaskWaitLimits`).
-/// Tells `session.taskProgress()` its percentage.
+/// Tells `session.taskProgress()` its percentage at each look.
 /// Returns `info.result` (empty `MoRef` if the task had none, e.g.
 /// `RemoveSnapshot_Task`/`ReconfigVM_Task`) on "success".
 /// Fails with `ErrorCode::IoError` on "error" (message taken from `info.error.localizedMessage`) or when a limit is

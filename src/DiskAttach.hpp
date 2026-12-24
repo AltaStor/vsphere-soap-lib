@@ -187,9 +187,10 @@ Error makeDatastoreDirectory(VimSession& session, const std::string& name,
 /// ESXi/vCenter version; this call is the actual, deterministic mechanism VMware provides for
 /// guaranteeing it, used the same way a real eager-zero-after-the-fact operation (e.g. a storage vMotion
 /// to eager-zeroed-thick) would end up invoking it internally.
+/// `capacityBytes` sets how long it may take without reporting progress.
 /// Fails with `ErrorCode::IoError` on SOAP failure.
 ///
-Error eagerZeroVirtualDisk(VimSession& session, const std::string& name,
-                                                  const MoRef& datacenter);
+Error eagerZeroVirtualDisk(VimSession& session, const std::string& name, const MoRef& datacenter,
+                           std::uint64_t capacityBytes);
 
 } // namespace VSphereSoap::Detail
