@@ -16,6 +16,7 @@
 #include <deque>
 #include <map>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <vector>
 
@@ -81,6 +82,16 @@ public:
 
         return VSphereSoap::Error(VSphereSoap::ErrorCode::IoError,
                                      "FakeHttpTransport: no response scripted for target " + target);
+    }
+
+    VSphereSoap::Result<Vim::HttpResponse> requestPostRead(const std::string& target,
+                                                           const std::vector<Vim::HttpHeader>& headers,
+                                                           std::string body, const std::stop_token& stop) override
+    {
+        if (stop.stop_requested()) {
+            return VSphereSoap::Error(VSphereSoap::ErrorCode::Cancelled, "stopped");
+        }
+        return request(Vim::HttpMethod::Post, target, headers, std::move(body));
     }
 
     VSphereSoap::Result<Vim::HttpResponse> requestPutFile(

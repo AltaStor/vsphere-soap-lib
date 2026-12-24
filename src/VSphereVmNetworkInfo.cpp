@@ -203,6 +203,11 @@ Error shutdownGuest(ClientConnection& connection, const PublicVmLocator& vm)
 
 Error destroyVm(ClientConnection& connection, const PublicVmLocator& vm)
 {
+    auto open = connection.get();
+    if (!open) {
+        return std::move(open).error();
+    }
+    const Vim::VimSession::IgnoreStop cleanup(*open.value()->session);
     return runVmTask(connection, vm, "Destroy_Task", "destroying");
 }
 

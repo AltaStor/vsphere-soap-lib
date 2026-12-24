@@ -100,6 +100,9 @@ struct DiskAttachResult {
 /// failure surfaces the exact datastore path/VM state a human needs to recover manually, following
 /// the same "(VM '...' was still created)"-style messaging callers use for the equivalent lease-side
 /// failures.
+/// When the session's stop token is stopped before the disk has been moved out of the placeholder's folder, the
+/// placeholder VM and its folder, the uploaded disk included, are removed and the error is `ErrorCode::Cancelled`, or
+/// `IoError` with what could not be removed. Once the disk has been moved, the rest is done in spite of a stop.
 ///
 Result<DiskAttachResult> attachUploadedDisk(VimSession& session, const DiskAttachSpec& spec);
 

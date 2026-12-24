@@ -10,9 +10,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <vector>
 
@@ -21,6 +23,15 @@
 namespace VSphereSoap {
 
 /// Connection parameters for `VmwareSoapDisk::open`.
+/// A snapshot this library took and could not remove again.
+struct VSphereLeftSnapshot {
+    std::string vmName;
+    std::string vmMoref;
+    std::string snapshotName;
+    std::string snapshotMoref;
+    std::string why;
+};
+
 struct ConnectParams {
     std::string host;
     std::uint16_t port = 443;
@@ -79,6 +90,21 @@ struct ConnectParams {
     int readConnections = 8;
     std::uint64_t readWindowBytes = std::uint64_t{8} << 20;
     int readWindowsAhead = 16;
+
+    /// Ends waits, retries and data transfers within a few seconds of a stop, with `ErrorCode::Cancelled`.
+    /// A call that changes something on the server is always waited for, and a running task is cancelled when the
+    /// server allows it and waited for in either case, so that nothing is still at work when the caller cleans up.
+    /// What undoes something (removing a snapshot, a VM or an upload) is not affected by a stop.
+    std::stop_token stopToken;
+
+    /// Told what the task being waited for does, e.g. "VirtualDiskManager.eagerZeroVirtualDisk", and its
+    /// percentage, each time that changes. Called on the thread that made the call.
+    std::function<void(const std::string& operation, int percent)> onTaskProgress;
+
+    /// Told of a snapshot `VmwareSoapDisk` took to read a disk and could not remove, which otherwise is only logged:
+    /// the VM keeps running on it until somebody removes it. Called on the thread that closes the disk (or whose
+    /// `open()` fails).
+    std::function<void(const VSphereLeftSnapshot& left)> onSnapshotLeft;
 };
 
 /// One byte range of a disk: `[offset, offset + length)`.

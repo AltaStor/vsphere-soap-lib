@@ -9,7 +9,9 @@
 // Analogous role to VimSession's namesake concept in every VIM client (govc, pyvmomi's SmartConnect,
 // ...): the thing every other VIM call is made through.
 
+#include <functional>
 #include <memory>
+#include <stop_token>
 #include <string>
 
 #include "vsphere-soap/vim/SoapClient.hpp"
@@ -77,7 +79,35 @@ public:
     /// Posts `requestNode` (see `SoapClient::call`) through this session. vSphere sessions expire
     /// server-side; if the call faults with `NotAuthenticated`, this re-`Login`s once and retries
     /// the same call before giving up.
-    Result<pugi::xml_document> call(const pugi::xml_node& requestNode);
+    /// `faultInfo`, if non-null, is filled in when the call failed with a SOAP fault, and left alone otherwise.
+    Result<pugi::xml_document> call(const pugi::xml_node& requestNode, SoapFaultInfo* faultInfo = nullptr);
+
+    /// What ends this session's waits and the calls that only read (see `SoapClient::setStopToken()`).
+    void setStopToken(std::stop_token token) { m_soap.setStopToken(std::move(token)); }
+    const std::stop_token& stopToken() const noexcept { return m_soap.stopToken(); }
+
+    /// Told the state of every vSphere task waited for: what it does, e.g.
+    /// "VirtualDiskManager.eagerZeroVirtualDisk", and its percentage, each time that changes.
+    using TaskProgress = std::function<void(const std::string& operation, int percent)>;
+    void setTaskProgress(TaskProgress progress) { m_taskProgress = std::move(progress); }
+    const TaskProgress& taskProgress() const noexcept { return m_taskProgress; }
+
+    /// Keeps a stop from ending what is done during its lifetime: cleaning up is what a stop asks for.
+    /// Not for a session that other threads use at the same time.
+    class IgnoreStop {
+    public:
+        explicit IgnoreStop(VimSession& session) : m_session(session), m_token(session.stopToken())
+        {
+            session.setStopToken({});
+        }
+        ~IgnoreStop() { m_session.setStopToken(std::move(m_token)); }
+        IgnoreStop(const IgnoreStop&) = delete;
+        IgnoreStop& operator=(const IgnoreStop&) = delete;
+
+    private:
+        VimSession& m_session;
+        std::stop_token m_token;
+    };
 
 private:
     VimSession(SoapClient& soap, std::string username, std::string password, MoRef propertyCollector,
@@ -100,6 +130,7 @@ private:
     MoRef m_viewManager;
     bool m_loggedIn = false;
     bool m_vcenter = false;
+    TaskProgress m_taskProgress;
 };
 
 } // namespace VSphereSoap::Vim

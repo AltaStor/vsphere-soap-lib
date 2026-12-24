@@ -14,6 +14,7 @@
 #include <thread>
 
 #include "SoapLog.hpp"
+#include "StopWait.hpp"
 #include "TaskWait.hpp"
 #include "vsphere-soap/Error.hpp"
 
@@ -527,7 +528,7 @@ Error moveVirtualDisk(VimSession& session, const std::string& sourceName, const 
     if (task.empty()) {
         return Error(ErrorCode::InvalidFormat, "MoveVirtualDisk_Task response missing task MoRef");
     }
-    Result<MoRef> waited = waitForVimTask(session, task);
+    Result<MoRef> waited = waitForVimTask(session, task, TaskWaitLimits::forDiskWork());
     if (!waited) {
         return std::move(waited).error();
     }
@@ -575,8 +576,14 @@ Error moveUploadedDisk(VimSession& session, const std::string& sourcePath, const
     }
     const std::string sourceExtent = "[" + datastore + "] " + sourceDir + extentName;
     const std::string destinationExtent = "[" + datastore + "] " + destinationDir + extentName;
+    if (session.stopToken().stop_requested()) {
+        return Error(ErrorCode::Cancelled, "stopped before moving " + sourcePath);
+    }
+    // Two renames that belong together, each done in a moment.
+    std::optional<VimSession::IgnoreStop> renaming(std::in_place, session);
     if (auto moved = moveDatastoreFile(session, sourceExtent, sourceDc, destinationExtent, destinationDc);
         !moved.ok()) {
+        renaming.reset();
         logger()->info("renaming extent {} failed ({}); moving the disk with MoveVirtualDisk_Task instead",
                         sourceExtent, moved.toString());
         return moveVirtualDisk(session, sourcePath, sourceDc, destinationPath, destinationDc);
@@ -674,7 +681,7 @@ Error eagerZeroVirtualDisk(VimSession& session, const std::string& name, const M
             if (task.empty()) {
                 return Error(ErrorCode::InvalidFormat, "EagerZeroVirtualDisk_Task response missing task MoRef");
             }
-            Result<MoRef> waited = waitForVimTask(session, task);
+            Result<MoRef> waited = waitForVimTask(session, task, TaskWaitLimits::forDiskWork());
             if (!waited) {
                 return std::move(waited).error();
             }
@@ -688,7 +695,9 @@ Error eagerZeroVirtualDisk(VimSession& session, const std::string& name, const M
         logger()->debug("EagerZeroVirtualDisk_Task on {} reported the file was not found (attempt {}/{}); retrying "
                          "after {}ms -- likely a brief datastore-index propagation lag, not a real absence",
                          name, attempt, kMaxAttempts, backoff.count());
-        std::this_thread::sleep_for(backoff);
+        if (!sleepUnlessStopped(backoff, session.stopToken())) {
+            return Error(ErrorCode::Cancelled, "stopped before eager-zeroing " + name);
+        }
         backoff = std::min(backoff * 2, kMaxBackoff);
     }
 }
@@ -708,9 +717,56 @@ Error unregisterVm(VimSession& session, const MoRef& vm)
     return {};
 }
 
-} // namespace
+/// The directory part of a datastore path: "[ds] vm" for "[ds] vm/disk.vmdk", empty for a file in the root.
+std::string dirOf(const std::string& path)
+{
+    const auto slash = path.find_last_of('/');
+    return slash == std::string::npos ? std::string() : path.substr(0, slash);
+}
 
-Result<DiskAttachResult> attachUploadedDisk(VimSession& session, const DiskAttachSpec& spec)
+/// Unregisters the placeholder VM and deletes its folder, which ImportVApp created for it alone, with every file in it.
+Error removePlaceholder(VimSession& session, const MoRef& vm, const std::string& folder, const MoRef& datacenter)
+{
+    if (auto unregistered = unregisterVm(session, vm); !unregistered.ok()) {
+        return Error(unregistered.code(), "VM " + vm.value + " could not be unregistered: " + unregistered.message());
+    }
+    if (folder.empty() || folder.back() == ']') {
+        return {};
+    }
+    if (auto removed = deleteDatastoreFile(session, folder, datacenter); !removed.ok()) {
+        return Error(removed.code(), "folder " + folder + " could not be deleted: " + removed.message());
+    }
+    return {};
+}
+
+/// After a stop that left the uploaded disk with its placeholder VM: removes both.
+Error removeUploaded(VimSession& session, const MoRef& placeholderVm, std::string folder)
+{
+    const VimSession::IgnoreStop cleanup(session);
+    VimInventory inventory(session);
+    if (folder.empty()) {
+        auto info = inventory.describeVm(placeholderVm);
+        if (!info) {
+            return std::move(info).error();
+        }
+        folder = dirOf(info.value().vmPathName);
+    }
+    auto datacenter = inventory.resolveDatacenterMoRef(placeholderVm);
+    if (!datacenter) {
+        return std::move(datacenter).error();
+    }
+    return removePlaceholder(session, placeholderVm, folder, datacenter.value());
+}
+
+/// Where the uploaded disk is while `attachUploadedDisk()` works on it.
+struct UploadedPlace
+{
+    std::string folder; // the placeholder VM's; empty until it has been asked for
+    bool movedOut = false;
+};
+
+/// `attachUploadedDisk()` without what it does on a stop.
+Result<DiskAttachResult> moveAndAttach(VimSession& session, const DiskAttachSpec& spec, UploadedPlace& place)
 {
     VimInventory inventory(session);
 
@@ -724,6 +780,7 @@ Result<DiskAttachResult> attachUploadedDisk(VimSession& session, const DiskAttac
                                                        " disk(s), expected exactly 1");
     }
     const VimDiskInfo uploadedDisk = placeholderInfo.value().disks.front();
+    place.folder = dirOf(uploadedDisk.rawFileName);
 
     // Without a target VM the disk is only moved out, to desiredDatastoreDir, and stays unattached.
     const bool attach = !spec.targetVm.empty();
@@ -777,7 +834,7 @@ Result<DiskAttachResult> attachUploadedDisk(VimSession& session, const DiskAttac
         }
         if (auto zeroed = eagerZeroVirtualDisk(session, uploadedDisk.rawFileName, placeholderDc.value());
             !zeroed.ok()) {
-            return Error(ErrorCode::IoError, "disk detached from placeholder VM " + spec.placeholderVm.value +
+            return Error(zeroed.code(), "disk detached from placeholder VM " + spec.placeholderVm.value +
                                                   " but forcing it eager-zeroed (before moving it) failed: " +
                                                   zeroed.message());
         }
@@ -786,10 +843,6 @@ Result<DiskAttachResult> attachUploadedDisk(VimSession& session, const DiskAttac
     const auto fileNameOf = [](const std::string& path) {
         const auto slash = path.find_last_of('/');
         return slash == std::string::npos ? path : path.substr(slash + 1);
-    };
-    const auto dirOf = [](const std::string& path) {
-        const auto slash = path.find_last_of('/');
-        return slash == std::string::npos ? std::string() : path.substr(0, slash);
     };
 
     // The uploaded disk's own filename is an implementation detail of the placeholder VM (vCenter names
@@ -866,12 +919,16 @@ Result<DiskAttachResult> attachUploadedDisk(VimSession& session, const DiskAttac
     if (auto moved = moveUploadedDisk(session, uploadedDisk.rawFileName, sourceDc.value(), destinationPath,
                                        destinationDc.value());
         !moved.ok()) {
-        return Error(ErrorCode::IoError, "disk detached from placeholder VM " + spec.placeholderVm.value +
+        return Error(moved.code(), "disk detached from placeholder VM " + spec.placeholderVm.value +
                                               " but failed to move its file from " + uploadedDisk.rawFileName +
                                               " to " + destinationPath + " (file left at its original path for "
                                               "manual recovery): " +
                                               moved.message());
     }
+
+    // What is left takes a moment, and the disk is where it belongs: a stop from here on comes too late.
+    place.movedOut = true;
+    const VimSession::IgnoreStop finishing(session);
 
     // --- unregister the (now disk-less) placeholder, then delete its folder (its .vmx/.nvram/log
     // files): best-effort both ---
@@ -902,6 +959,24 @@ Result<DiskAttachResult> attachUploadedDisk(VimSession& session, const DiskAttac
     // needsEagerZeroFixup=false: already handled above, before the move.
     return attachDiskFile(session, spec.targetVm, destinationPath, uploadedDisk.capacityBytes, spec.controller,
                            spec.diskProvisioning, /*needsEagerZeroFixup=*/false);
+}
+
+} // namespace
+
+Result<DiskAttachResult> attachUploadedDisk(VimSession& session, const DiskAttachSpec& spec)
+{
+    UploadedPlace place;
+    Result<DiskAttachResult> result = moveAndAttach(session, spec, place);
+    if (result || place.movedOut || !session.stopToken().stop_requested()) {
+        return result;
+    }
+    logger()->info("stopped before the uploaded disk was attached ({}); removing placeholder VM {}",
+                   result.error().message(), spec.placeholderVm.value);
+    if (auto removed = removeUploaded(session, spec.placeholderVm, place.folder); !removed.ok()) {
+        return Error(ErrorCode::IoError, "stopped before the uploaded disk was attached, and it could not be removed: " +
+                                              removed.message());
+    }
+    return Error(ErrorCode::Cancelled, "stopped before the uploaded disk was attached; the upload was removed");
 }
 
 Result<DiskAttachResult> attachDiskFile(VimSession& session, const MoRef& targetVm, const std::string& datastorePath,

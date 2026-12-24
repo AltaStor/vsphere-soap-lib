@@ -59,7 +59,8 @@ Nothing throws across the API. `ErrorCode` stays coarse, for callers to branch o
 `Result` and `Error` are the library's own vocabulary types and stay inside it: a tool with an error type of its
 own converts at its adapter, where a default `Error` (code `NoError`) means success.
 
-Tasks are polled with a capped exponential backoff (250 ms up to 5 s) for at most 10 minutes; a lease has 5
+Tasks are polled with a capped exponential backoff (250 ms up to 5 s) until they end, or until their percentage has not moved for
+10 minutes (an hour for work that grows with a disk, such as eager-zeroing); a lease has 5
 minutes to become ready.
 
 ## 4. Export
@@ -155,6 +156,7 @@ powered off; hot-add has not been tested.
 | Upload fails or is cancelled | Placeholder with a partial disk, lease open | The caller destroys the placeholder with `destroyPlaceholderVm()`; nothing useful was produced |
 | `HttpNfcLeaseComplete` fails | Placeholder with a fully written disk | Reported, nothing deleted |
 | Detach fails | Placeholder still owns the disk | Reported with the placeholder's id; safe to retry the whole attach |
+| Stopped before the move | Nothing | The placeholder and the uploaded disk are removed; reported as `Cancelled`, or with what could not be removed |
 | Move fails | Disk detached, still in the placeholder's folder | Reported with the file's current path |
 | Unregister fails | Disk moved, empty placeholder still listed | Logged and ignored; clutter, not data risk |
 | Attach fails | Disk in the target's folder, attached to nothing | Reported with the path and the chosen controller and unit, so only the last call needs a retry |

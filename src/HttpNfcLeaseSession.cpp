@@ -11,6 +11,7 @@
 
 #include "vsphere-soap/vim/SoapClient.hpp"
 #include "SoapLog.hpp"
+#include "StopWait.hpp"
 #include "vsphere-soap/vim/VimSession.hpp"
 #include "vsphere-soap/Error.hpp"
 
@@ -392,7 +393,9 @@ Result<pugi::xml_node> waitForLeaseReady(VimSession& session, const MoRef& lease
         if (std::chrono::steady_clock::now() >= deadline) {
             return Error(ErrorCode::IoError, "HttpNfcLease " + lease.value + " timed out waiting to become ready");
         }
-        std::this_thread::sleep_for(backoff);
+        if (!sleepUnlessStopped(backoff, session.stopToken())) {
+            return Error(ErrorCode::Cancelled, "stopped while waiting for HttpNfcLease " + lease.value);
+        }
         backoff = std::min(backoff * 2, kMaxBackoff);
     }
 }

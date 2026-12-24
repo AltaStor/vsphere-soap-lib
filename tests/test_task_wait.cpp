@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright © 2026 Norvitex OÜ (AltaStor.com)
+
+// Waiting for server tasks, and what a stop does to them
+
+#include <gtest/gtest.h>
+
+#include <chrono>
+#include <functional>
+#include <map>
+#include <memory>
+#include <stop_token>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "DiskAttach.hpp"
+#include "SnapshotScope.hpp"
+#include "TaskWait.hpp"
+#include "fake_http_transport.hpp"
+
+namespace VSphereSoap {
+namespace {
+
+using namespace std::chrono_literals;
+using Detail::TaskWaitLimits;
+using Test::FakeHttpTransport;
+using Vim::HttpResponse;
+using Vim::MoRef;
+using Clock = std::chrono::steady_clock;
+
+HttpResponse soapResponse(const std::string& element)
+{
+    HttpResponse response;
+    response.status = 200;
+    response.body = "<soapenv:Envelope xmlns:soapenv=\"http://schemas.xmlsoap.org/soap/envelope/\"><soapenv:Body>" +
+                    element + "</soapenv:Body></soapenv:Envelope>";
+    return response;
+}
+
+HttpResponse taskStarted(const std::string& operation, const std::string& task)
+{
+    return soapResponse("<" + operation + "Response xmlns=\"urn:vim25\"><returnval type=\"Task\">" + task +
+                        "</returnval></" + operation + "Response>");
+}
+
+HttpResponse properties(const std::vector<std::pair<std::string, std::string>>& values)
+{
+    std::string props;
+    for (const auto& [name, value] : values) {
+        props += "<propSet><name>" + name + "</name><val>" + value + "</val></propSet>";
+    }
+    return soapResponse("<RetrievePropertiesExResponse xmlns=\"urn:vim25\"><returnval><objects>"
+                        "<obj type=\"Task\">x</obj>" + props +
+                        "</objects></returnval></RetrievePropertiesExResponse>");
+}
+
+HttpResponse running(int percent, bool cancelable = false)
+{
+    return properties({{"info.state", "running"},
+                       {"info.progress", std::to_string(percent)},
+                       {"info.cancelable", cancelable ? "true" : "false"},
+                       {"info.descriptionId", "VirtualDiskManager.eagerZeroVirtualDisk"}});
+}
+
+HttpResponse failed(const std::string& why)
+{
+    return properties({{"info.state", "error"}, {"info.error", "<localizedMessage>" + why + "</localizedMessage>"}});
+}
+
+class TaskWaitTest : public ::testing::Test
+{
+protected:
+    void SetUp() override
+    {
+        m_fake.queueForOperation(
+            "RetrieveServiceContent",
+            soapResponse("<RetrieveServiceContentResponse xmlns=\"urn:vim25\"><returnval>"
+                         "<rootFolder type=\"Folder\">group-d1</rootFolder>"
+                         "<propertyCollector type=\"PropertyCollector\">propertyCollector</propertyCollector>"
+                         "<fileManager type=\"FileManager\">FileManager</fileManager>"
+                         "<sessionManager type=\"SessionManager\">SessionManager</sessionManager>"
+                         "<searchIndex type=\"SearchIndex\">SearchIndex</searchIndex>"
+                         "</returnval></RetrieveServiceContentResponse>"));
+        m_fake.queueForOperation("Login", soapResponse("<LoginResponse xmlns=\"urn:vim25\"><returnval><key>k</key>"
+                                                       "</returnval></LoginResponse>"));
+        m_fake.queueForOperation("Logout", soapResponse("<LogoutResponse xmlns=\"urn:vim25\"/>"));
+        m_soap = std::make_unique<Vim::SoapClient>(m_fake, "vcenter.example.com");
+        auto session = Vim::VimSession::open(*m_soap, "user", "pass");
+        ASSERT_TRUE(session) << session.error().toString();
+        m_session = std::move(session).value();
+    }
+
+    void poll(HttpResponse answer) { m_fake.queueForOperation("RetrievePropertiesEx", std::move(answer)); }
+
+    int count(const std::string& operation) const
+    {
+        int n = 0;
+        for (const auto& request : m_fake.m_requests) {
+            n += FakeHttpTransport::operationOf(request.body) == operation ? 1 : 0;
+        }
+        return n;
+    }
+
+    FakeHttpTransport m_fake;
+    std::unique_ptr<Vim::SoapClient> m_soap;
+    std::unique_ptr<Vim::VimSession> m_session;
+    const MoRef m_task{"Task", "task-1"};
+};
+
+TEST_F(TaskWaitTest, ATaskThatMakesProgressIsWaitedForAndReported)
+{
+    for (const int percent : {0, 10, 10, 40}) {
+        poll(running(percent));
+    }
+    poll(properties({{"info.state", "success"}}));
+    std::vector<std::pair<std::string, int>> told;
+    m_session->setTaskProgress([&told](const std::string& what, int percent) { told.emplace_back(what, percent); });
+
+    // The waits between the questions add up to 250 + 500 + 1000 + 2000 ms, more than the limit.
+    TaskWaitLimits limits;
+    limits.withoutProgress = 2500ms;
+    auto done = Detail::waitForVimTask(*m_session, m_task, limits);
+    ASSERT_TRUE(done) << done.error().toString();
+    const std::string zeroing = "VirtualDiskManager.eagerZeroVirtualDisk";
+    EXPECT_EQ(told, (std::vector<std::pair<std::string, int>>{{zeroing, 0}, {zeroing, 10}, {zeroing, 40}}));
+}
+
+TEST_F(TaskWaitTest, ATaskWithoutProgressIsGivenUp)
+{
+    poll(running(30));
+    TaskWaitLimits limits;
+    limits.withoutProgress = 600ms;
+    auto given = Detail::waitForVimTask(*m_session, m_task, limits);
+    ASSERT_FALSE(given);
+    EXPECT_EQ(given.error().code(), ErrorCode::IoError);
+    EXPECT_NE(given.error().message().find("may still be running (30%)"), std::string::npos)
+        << given.error().message();
+}
+
+TEST_F(TaskWaitTest, AStopCancelsTheTaskAndWaitsForItsEnd)
+{
+    poll(running(30, true));
+    poll(running(30, true));
+    poll(running(30, true));
+    poll(failed("The task was canceled by a user."));
+    m_fake.queueForOperation("CancelTask", soapResponse("<CancelTaskResponse xmlns=\"urn:vim25\"/>"));
+    std::stop_source stop;
+    stop.request_stop();
+    m_session->setStopToken(stop.get_token());
+    auto ended = Detail::waitForVimTask(*m_session, m_task);
+    ASSERT_FALSE(ended);
+    EXPECT_EQ(ended.error().code(), ErrorCode::Cancelled) << ended.error().toString();
+    EXPECT_EQ(count("CancelTask"), 1);
+}
+
+TEST_F(TaskWaitTest, AStopWaitsForATaskThatCannotBeCancelled)
+{
+    poll(running(30));
+    poll(running(60));
+    poll(properties({{"info.state", "success"}}));
+    std::stop_source stop;
+    stop.request_stop();
+    m_session->setStopToken(stop.get_token());
+    auto done = Detail::waitForVimTask(*m_session, m_task);
+    EXPECT_TRUE(done) << done.error().toString();
+    EXPECT_EQ(count("CancelTask"), 0);
+}
+
+TEST_F(TaskWaitTest, ALostConnectionIsAskedAgainForAWhile)
+{
+    // Nothing is scripted, so every question fails like a lost connection.
+    TaskWaitLimits limits;
+    limits.withoutAnswer = 600ms;
+    auto lost = Detail::waitForVimTask(*m_session, m_task, limits);
+    ASSERT_FALSE(lost);
+    EXPECT_EQ(lost.error().code(), ErrorCode::IoError);
+    EXPECT_GE(count("RetrievePropertiesEx"), 2);
+}
+
+TEST_F(TaskWaitTest, ASnapshotIsRemovedAfterAStopAndOneThatStaysIsNamed)
+{
+    poll(properties({})); // no snapshot of that name yet
+    poll(soapResponse("<RetrievePropertiesExResponse xmlns=\"urn:vim25\"><returnval><objects><obj type=\"Task\">x</obj>"
+                      "<propSet><name>info.state</name><val>success</val></propSet><propSet><name>info.result</name>"
+                      "<val type=\"VirtualMachineSnapshot\">snapshot-9</val></propSet>"
+                      "</objects></returnval></RetrievePropertiesExResponse>")); // created
+    poll(failed("The datastore is full.")); // removed the first time
+    poll(properties({{"info.state", "success"}}));
+    m_fake.queueForOperation("CreateSnapshot_Task", taskStarted("CreateSnapshot_Task", "task-1"));
+    m_fake.queueForOperation("RemoveSnapshot_Task", taskStarted("RemoveSnapshot_Task", "task-2"));
+    auto scope = Detail::SnapshotScope::create(*m_session, MoRef{"VirtualMachine", "vm-7"}, "reading");
+    ASSERT_TRUE(scope) << scope.error().toString();
+
+    std::stop_source stop;
+    stop.request_stop();
+    m_session->setStopToken(stop.get_token());
+    const Error left = scope.value()->remove();
+    ASSERT_FALSE(left.ok());
+    for (const char* part : {"'reading'", "snapshot-9", "vm-7", "The datastore is full."}) {
+        EXPECT_NE(left.message().find(part), std::string::npos) << left.message();
+    }
+    EXPECT_TRUE(scope.value()->remove().ok());
+    scope.value().reset(); // has nothing left to do
+    EXPECT_EQ(count("RemoveSnapshot_Task"), 2);
+}
+
+// A stop before the uploaded disk has a place in its VM leaves neither the disk nor the VM it came with.
+TEST_F(TaskWaitTest, AStopBeforeAnAttachRemovesTheUploadAndItsPlaceholderVm)
+{
+    const auto answer = [](const std::string& type, const std::string& id, const std::string& props) {
+        return soapResponse("<RetrievePropertiesExResponse xmlns=\"urn:vim25\"><returnval><objects><obj type=\"" +
+                            type + "\">" + id + "</obj>" + props +
+                            "</objects></returnval></RetrievePropertiesExResponse>");
+    };
+    poll(answer("VirtualMachine", "vm-9",
+                "<propSet><name>name</name><val>upload</val></propSet>"
+                "<propSet><name>config.files.vmPathName</name><val>[ds] upload/upload.vmx</val></propSet>"));
+    poll(answer("VirtualMachine", "vm-9",
+                "<propSet><name>parent</name><val type=\"Datacenter\">datacenter-2</val></propSet>"));
+    poll(answer("Datacenter", "datacenter-2", "<propSet><name>name</name><val>dc</val></propSet>"));
+    poll(properties({{"info.state", "success"}}));
+    m_fake.queueForOperation("UnregisterVM", soapResponse("<UnregisterVMResponse xmlns=\"urn:vim25\"/>"));
+    m_fake.queueForOperation("DeleteDatastoreFile_Task", taskStarted("DeleteDatastoreFile_Task", "task-3"));
+
+    std::stop_source stop;
+    stop.request_stop();
+    m_session->setStopToken(stop.get_token());
+    Detail::DiskAttachSpec spec;
+    spec.placeholderVm = MoRef{"VirtualMachine", "vm-9"};
+    spec.targetVm = MoRef{"VirtualMachine", "vm-1"};
+    auto attached = Detail::attachUploadedDisk(*m_session, spec);
+    ASSERT_FALSE(attached);
+    EXPECT_EQ(attached.error().code(), ErrorCode::Cancelled) << attached.error().toString();
+    EXPECT_EQ(count("UnregisterVM"), 1);
+    ASSERT_EQ(count("DeleteDatastoreFile_Task"), 1);
+    bool folderNamed = false;
+    for (const auto& request : m_fake.m_requests) {
+        folderNamed = folderNamed || request.body.find("<name>[ds] upload</name>") != std::string::npos;
+    }
+    EXPECT_TRUE(folderNamed);
+}
+
+} // namespace
+} // namespace VSphereSoap

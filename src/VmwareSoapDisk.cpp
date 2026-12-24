@@ -11,7 +11,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
-#include <thread>
 #include <utility>
 
 #include "vsphere-soap/vim/CbtQuery.hpp"
@@ -22,6 +21,7 @@
 #include "SnapshotScope.hpp"
 #include "vsphere-soap/vim/SoapClient.hpp"
 #include "SoapLog.hpp"
+#include "StopWait.hpp"
 #include "vsphere-soap/vim/VimInventory.hpp"
 #include "vsphere-soap/vim/VimSession.hpp"
 #include "vsphere-soap/vim/VimTypes.hpp"
@@ -192,7 +192,7 @@ Result<std::pair<std::string, std::string>> resolveGetTarget(Vim::IHttpTransport
 /// idempotent. A short body or any other status fails at once.
 Result<std::uint64_t> getRange(Vim::IHttpTransport& transport, const std::string& target, const std::string& cookie,
                                std::uint64_t offset, std::span<std::byte> out,
-                               const Detail::RangeReadAhead::ServerBusy& busy)
+                               const Detail::RangeReadAhead::ServerBusy& busy, const std::stop_token& stop)
 {
     const std::uint64_t want = out.size();
     const std::uint64_t endInclusive = offset + want - 1;
@@ -210,11 +210,13 @@ Result<std::uint64_t> getRange(Vim::IHttpTransport& transport, const std::string
         if (!responseResult) {
             logger()->debug("readAt offset={} len={} attempt {}/{} failed: {}", offset, want, attempt,
                              kMaxRangeAttempts, responseResult.error().toString());
-            if (attempt == kMaxRangeAttempts) {
+            if (attempt == kMaxRangeAttempts || responseResult.error().code() == ErrorCode::Cancelled) {
                 return std::move(responseResult).error();
             }
             busy();
-            std::this_thread::sleep_for(backoff(attempt));
+            if (!Detail::sleepUnlessStopped(backoff(attempt), stop)) {
+                return Error(ErrorCode::Cancelled, "stopped while reading " + target);
+            }
             continue;
         }
 
@@ -232,7 +234,9 @@ Result<std::uint64_t> getRange(Vim::IHttpTransport& transport, const std::string
             logger()->debug("readAt offset={} len={} attempt {}/{} got HTTP {} ({}), retrying", offset, want, attempt,
                              kMaxRangeAttempts, response.status, response.body.substr(0, 300));
             busy();
-            std::this_thread::sleep_for(backoff(attempt));
+            if (!Detail::sleepUnlessStopped(backoff(attempt), stop)) {
+                return Error(ErrorCode::Cancelled, "stopped while reading " + target);
+            }
             continue;
         }
         logger()->warn("readAt offset={} len={} failed: HTTP {}", offset, want, response.status);
@@ -267,6 +271,48 @@ public:
     Impl(std::unique_ptr<Vim::IHttpTransport> transport, std::string host)
         : m_transport(std::move(transport)), m_soap(*m_transport, std::move(host)) {}
 
+    ~Impl()
+    {
+        stopReading();
+        if (m_session) {
+            m_session->setStopToken({}); // what is left to do is the cleanup
+        }
+        m_export.reset();
+        if (m_snapshotScope) {
+            removeSnapshot();
+        }
+    }
+
+    Impl(const Impl&) = delete;
+    Impl& operator=(const Impl&) = delete;
+
+    /// Ends the reads in progress and waits for their threads.
+    void stopReading()
+    {
+        m_readsEnd.request_stop();
+        m_readAhead.reset();
+        m_smallReadTransport.reset();
+    }
+
+    void removeSnapshot() noexcept
+    {
+        try {
+            const std::string moref = m_snapshotScope->snapshot().value;
+            const Error left = m_snapshotScope->remove();
+            m_snapshotScope.reset();
+            if (left.ok()) {
+                return;
+            }
+            logger()->error("VM '{}' keeps a snapshot: {}", m_vmName, left.message());
+            if (m_params.onSnapshotLeft) {
+                m_params.onSnapshotLeft(
+                    VSphereLeftSnapshot{m_vmName, m_vm.value, m_snapshotName, moref, left.message()});
+            }
+        } catch (...) {
+            // Never propagate out of a destructor.
+        }
+    }
+
     // Declared in the order they are acquired, so they are released in reverse: the lease before the snapshot it
     // exports, the snapshot before the session that took it.
     std::unique_ptr<Vim::IHttpTransport> m_transport;
@@ -275,6 +321,8 @@ public:
     std::unique_ptr<Detail::SnapshotScope> m_snapshotScope; // only when open() took the snapshot itself
     std::unique_ptr<Detail::ExportStreamReader> m_export;  // only for an exported disk
     Vim::MoRef m_vm;
+    std::string m_vmName;
+    std::string m_snapshotName;
     Vim::VimDiskInfo m_disk;
     std::string m_getPath;
     std::string m_getQuery;
@@ -285,6 +333,15 @@ public:
     bool m_cbtActive = false;
     std::string m_cbtUnavailableReason;
     std::uint64_t m_bytesReadLogged = 0; // watermark for the throttled progress log in readAt()
+
+    // Stopped by the caller's token and when the disk is closed.
+    std::stop_source m_readsEnd;
+    std::optional<std::stop_callback<std::function<void()>>> m_stopLink;
+
+    void linkStop(const std::stop_token& stop)
+    {
+        m_stopLink.emplace(stop, [this] { m_readsEnd.request_stop(); });
+    }
 
     // Direct reads go through m_readAhead, made on the first read: its workers each open their own connection
     // to `m_params.host` and send the session cookie. Last, so it stops before anything it reads from goes.
@@ -314,10 +371,11 @@ public:
         if (!m_smallReadTransport) {
             m_smallReadTransport = std::make_unique<Vim::HttpTransportAdapter>(
                 m_params.host, m_params.port, m_params.verifyTlsCertificate, m_params.pinnedThumbprint);
+            m_smallReadTransport->setStopToken(m_readsEnd.get_token());
         }
         const std::uint64_t want = std::min<std::uint64_t>(out.size(), m_virtualSizeBytes - offset);
         auto read = getRange(*m_smallReadTransport, m_getPath + "?" + m_getQuery, m_soap.sessionCookie(), offset,
-                             out.first(static_cast<std::size_t>(want)), [] {});
+                             out.first(static_cast<std::size_t>(want)), [] {}, m_readsEnd.get_token());
         if (read) {
             m_smallReadEnd = offset + read.value();
             m_smallReadDone = true;
@@ -354,9 +412,11 @@ public:
         for (int i = 0; i < connections; ++i) {
             std::shared_ptr<Vim::IHttpTransport> transport = std::make_shared<Vim::HttpTransportAdapter>(
                 m_params.host, m_params.port, m_params.verifyTlsCertificate, m_params.pinnedThumbprint);
-            fetchers.push_back([transport, target, cookie](std::uint64_t offset, std::span<std::byte> out,
+            const std::stop_token stop = m_readsEnd.get_token();
+            transport->setStopToken(stop);
+            fetchers.push_back([transport, target, cookie, stop](std::uint64_t offset, std::span<std::byte> out,
                                                            const Detail::RangeReadAhead::ServerBusy& busy) {
-                return getRange(*transport, target, cookie, offset, out, busy);
+                return getRange(*transport, target, cookie, offset, out, busy, stop);
             });
         }
         logger()->debug("reading disk '{}' with {} connection(s), {} MiB windows, {} ahead", m_disk.key, connections,
@@ -449,6 +509,9 @@ Result<std::unique_ptr<VmwareSoapDisk>> VmwareSoapDisk::open(const ConnectParams
         return std::move(sessionResult).error();
     }
     impl->m_session = std::move(sessionResult).value();
+    impl->m_session->setStopToken(params.stopToken);
+    impl->m_session->setTaskProgress(params.onTaskProgress);
+    impl->linkStop(params.stopToken);
 
     Vim::VimInventory inventory(*impl->m_session);
 
@@ -482,6 +545,8 @@ Result<std::unique_ptr<VmwareSoapDisk>> VmwareSoapDisk::open(const ConnectParams
         return std::move(vmInfoResult).error();
     }
     const Vim::VimVmInfo& vmInfo = vmInfoResult.value();
+    impl->m_vmName = vmInfo.name;
+    impl->m_snapshotName = snapshotName;
     logger()->debug("VM '{}' has {} disk(s)", vmInfo.name, vmInfo.disks.size());
 
     if (vmInfo.powerState != Vim::VimPowerState::PoweredOff && vmInfo.powerState != Vim::VimPowerState::PoweredOn) {
@@ -538,9 +603,9 @@ Result<std::unique_ptr<VmwareSoapDisk>> VmwareSoapDisk::open(const ConnectParams
         const bool quiesce = params.quiesce && vmInfo.powerState == Vim::VimPowerState::PoweredOn;
         auto snapshotResult = Detail::SnapshotScope::create(*impl->m_session, impl->m_vm, snapshotName, quiesce);
         if (!snapshotResult) {
-            if (exported) {
+            if (exported || snapshotResult.error().code() == ErrorCode::Cancelled) {
                 return Error(snapshotResult.error().code(), "failed to snapshot VM '" + vmInfo.name +
-                                                                "' for export: " + snapshotResult.error().message());
+                                                                "' to read its disk: " + snapshotResult.error().message());
             }
             impl->m_cbtUnavailableReason =
                 "failed to create CBT baseline snapshot: " + snapshotResult.error().message();
@@ -573,7 +638,7 @@ Result<std::unique_ptr<VmwareSoapDisk>> VmwareSoapDisk::open(const ConnectParams
     } else if (!snapshot.empty()) {
         auto allocated = cbt.queryAllocatedExtents(impl->m_vm, snapshot, impl->m_disk.key, impl->m_virtualSizeBytes);
         if (!allocated) {
-            if (!params.cbtChangeId.empty()) {
+            if (!params.cbtChangeId.empty() || allocated.error().code() == ErrorCode::Cancelled) {
                 return Error(allocated.error().code(),
                              "failed to query allocated extents: " + allocated.error().message());
             }
@@ -645,7 +710,7 @@ VmwareSoapDisk::~VmwareSoapDisk()
 {
     if (m_impl && m_impl->m_readAhead) {
         const auto stats = m_impl->m_readAhead->stats();
-        m_impl->m_readAhead.reset(); // stop the workers before anything they use goes
+        m_impl->stopReading(); // the workers go before anything they use
         if (stats.fetchedBytes != 0 || stats.zeroBytes != 0) {
             using Secs = std::chrono::duration<double>;
             const double total =

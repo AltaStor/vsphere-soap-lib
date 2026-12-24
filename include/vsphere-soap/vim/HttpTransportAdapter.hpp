@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <stop_token>
 #include <string>
 
 #include "vsphere-soap/vim/HttpsRestClient.hpp"
@@ -27,8 +28,19 @@ public:
                                                   const std::vector<HttpHeader>& headers,
                                                   std::string body) override
     {
-        return m_client.request(method, target, headers, std::move(body));
+        return m_client.request(method, target, headers, body);
     }
+
+    Result<HttpResponse> requestPostRead(const std::string& target, const std::vector<HttpHeader>& headers,
+                                         std::string body, const std::stop_token& stop) override
+    {
+        HttpsRestClient::RequestOptions options;
+        options.repeatable = true;
+        options.stopToken = stop;
+        return m_client.request(HttpMethod::Post, target, headers, body, options);
+    }
+
+    void setStopToken(std::stop_token token) override { m_client.setStopToken(std::move(token)); }
 
     Result<HttpResponse> requestPutFile(const std::string& target, const std::vector<HttpHeader>& headers,
                                                         const std::string& localFilePath,

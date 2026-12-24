@@ -129,6 +129,7 @@ Result<std::unique_ptr<VSphereImportSession>> VSphereImportSession::begin(const 
         return std::move(sessionResult).error();
     }
     impl->m_session = std::move(sessionResult).value();
+    impl->m_session->setStopToken(params.stopToken);
 
     auto leaseResult = Detail::HttpNfcLeaseSession::begin(*impl->m_session, toInternalSpec(spec));
     if (!leaseResult) {
@@ -137,6 +138,8 @@ Result<std::unique_ptr<VSphereImportSession>> VSphereImportSession::begin(const 
         return std::move(leaseResult).error();
     }
     impl->m_lease = std::move(leaseResult).value();
+    // From here on the session only keeps the lease alive and ends it, also after a stop.
+    impl->m_session->setStopToken({});
     impl->m_vmId = impl->m_lease->vm().value;
     impl->m_deviceUrls.reserve(impl->m_lease->deviceUrls().size());
     for (const auto& du : impl->m_lease->deviceUrls()) {

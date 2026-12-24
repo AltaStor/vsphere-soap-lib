@@ -302,6 +302,7 @@ Result<std::unique_ptr<VSphereDatastoreBackend>> VSphereDatastoreBackend::open(V
     auto impl = std::make_unique<Impl>();
     impl->m_transport = std::make_unique<HttpTransportAdapter>(url.host, url.port, params.verifyTlsCertificate,
                                                                 params.pinnedThumbprint);
+    impl->m_transport->setStopToken(params.stopToken);
     impl->m_putTarget = url.target;
     impl->m_virtualSizeBytes = params.virtualSizeBytes;
     impl->m_grainSizeBytes = params.grainSizeSectors * StreamOptimizedVmdkEncoder::kSectorSizeBytes;

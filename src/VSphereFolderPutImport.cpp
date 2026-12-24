@@ -425,6 +425,7 @@ Error Detail::cleanupFolderPutImport(Detail::ClientConnection& connection, const
         return std::move(open).error();
     }
     Vim::VimSession* session = open.value()->session.get();
+    const Vim::VimSession::IgnoreStop cleanup(*session);
     Vim::VimInventory inventory(*session);
 
     auto vmMorefResult = Detail::findVm(inventory, targetVm);

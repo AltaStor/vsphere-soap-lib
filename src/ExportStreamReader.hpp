@@ -20,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stop_token>
 #include <span>
 #include <string>
 #include <thread>
@@ -106,7 +107,9 @@ private:
     std::mutex m_mutex;
     std::condition_variable m_changed;
     std::deque<Grain> m_queue;
-    bool m_stop = false;          // set by the reader: the download thread gives up
+    bool m_stop = false;          // set by the destructor: the download thread gives up
+    std::stop_source m_downloadEnd; // ends its network reads: the session's stop, or the destructor
+    std::optional<std::stop_callback<std::function<void()>>> m_stopLink;
     bool m_downloadDone = false;  // set by the download thread
     bool m_streamComplete = false; // the end-of-stream marker was read
     Error m_downloadError;

@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <stop_token>
 #include <string>
 
 #include "vsphere-soap/Result.hpp"
@@ -58,6 +59,10 @@ struct VSphereFolderPutBackendParams {
     /// `VSphereDatastoreBackendParams::perOperationTimeout`'s own doc comment (not the overall transfer,
     /// which has no timeout of its own).
     std::chrono::seconds perOperationTimeout{300};
+
+    /// Ends the upload with `ErrorCode::Cancelled` within a fraction of a second of a stop, also while the server
+    /// takes no data.
+    std::stop_token stopToken;
 };
 
 /// Write-only disk that streams a monolithicFlat VMDK's raw extent with one HTTPS PUT of a precomputed

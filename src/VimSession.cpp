@@ -146,14 +146,17 @@ void VimSession::logoutBestEffort() noexcept
     }
 }
 
-Result<pugi::xml_document> VimSession::call(const pugi::xml_node& requestNode)
+Result<pugi::xml_document> VimSession::call(const pugi::xml_node& requestNode, SoapFaultInfo* faultInfo)
 {
-    SoapFaultInfo faultInfo;
-    auto result = m_soap.call(requestNode, &faultInfo);
+    SoapFaultInfo fault;
+    auto result = m_soap.call(requestNode, &fault);
     if (result) {
         return result;
     }
-    if (faultInfo.typeName != "NotAuthenticated") {
+    if (fault.typeName != "NotAuthenticated") {
+        if (faultInfo != nullptr) {
+            *faultInfo = std::move(fault);
+        }
         return std::move(result).error();
     }
 
@@ -162,7 +165,7 @@ Result<pugi::xml_document> VimSession::call(const pugi::xml_node& requestNode)
     if (!reloginResult.ok()) {
         return reloginResult;
     }
-    return m_soap.call(requestNode);
+    return m_soap.call(requestNode, faultInfo);
 }
 
 } // namespace VSphereSoap::Vim

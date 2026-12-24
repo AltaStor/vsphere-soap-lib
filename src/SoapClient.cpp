@@ -42,6 +42,12 @@ std::string_view localName(std::string_view qualifiedName)
     return colon == std::string_view::npos ? qualifiedName : qualifiedName.substr(colon + 1);
 }
 
+// Whether `operation` only reads, so that the server may get it twice and nothing is lost when it is given up.
+bool onlyReads(std::string_view operation)
+{
+    return operation.starts_with("Retrieve") || operation.starts_with("Find") || operation.starts_with("Query");
+}
+
 } // namespace
 
 pugi::xml_node soapBodyContent(const pugi::xml_document& doc)
@@ -84,8 +90,14 @@ Result<pugi::xml_document> SoapClient::call(const pugi::xml_node& requestNode, S
         headers.push_back({"Cookie", m_sessionCookie});
     }
 
-    auto responseResult = m_transport.request(HttpMethod::Post, m_path, headers, requestXml.str());
+    auto responseResult = onlyReads(operation)
+                              ? m_transport.requestPostRead(m_path, headers, requestXml.str(), m_stopToken)
+                              : m_transport.request(HttpMethod::Post, m_path, headers, requestXml.str());
     if (!responseResult) {
+        if (responseResult.error().code() == ErrorCode::Cancelled) {
+            logger()->debug("{} {} was stopped", m_host, operation);
+            return std::move(responseResult).error();
+        }
         logger()->warn("{} {} failed: {}", m_host, operation, responseResult.error().toString());
         return std::move(responseResult).error();
     }

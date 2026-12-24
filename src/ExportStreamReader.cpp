@@ -163,6 +163,8 @@ Result<std::unique_ptr<ExportStreamReader>> ExportStreamReader::open(VimSession&
         transportFactory
             ? transportFactory(data.host, data.port, verifyTlsCertificate, picked->sslThumbprint)
             : std::make_unique<HttpTransportAdapter>(data.host, data.port, verifyTlsCertificate, picked->sslThumbprint);
+    transport->setStopToken(reader->m_downloadEnd.get_token());
+    reader->m_stopLink.emplace(session.stopToken(), [end = reader->m_downloadEnd]() mutable { end.request_stop(); });
     reader->m_thread = std::thread(&ExportStreamReader::download, reader.get(), std::move(transport),
                                    url.value().target);
     return reader;
@@ -174,6 +176,7 @@ ExportStreamReader::~ExportStreamReader()
         std::lock_guard lock(m_mutex);
         m_stop = true;
     }
+    m_downloadEnd.request_stop();
     m_changed.notify_all();
     if (m_thread.joinable()) {
         m_thread.join();
@@ -218,7 +221,7 @@ void ExportStreamReader::download(std::unique_ptr<IHttpTransport> transport, std
         std::lock_guard lock(m_mutex);
         m_downloadDone = true;
         m_streamComplete = decoder.finished();
-        if (error.code() != ErrorCode::Cancelled) {
+        if (!m_stop) {
             m_downloadError = std::move(error);
         }
     }

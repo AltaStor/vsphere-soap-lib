@@ -56,10 +56,13 @@ public:
     static Result<std::unique_ptr<SnapshotScope>> create(VimSession& session, const MoRef& vm,
                                                                           std::string name, bool quiesce = false);
 
-    /// Calls `RemoveSnapshot_Task` and waits for it, best-effort: any failure is swallowed (never
-    /// thrown, never surfaced).
-    /// Leaving a snapshot behind on a customer's vCenter is unacceptable, so this always attempts
-    /// removal even when the snapshot was never actually used for anything.
+    /// Calls `RemoveSnapshot_Task` and waits for it, whether or not a stop has been requested on the session.
+    /// Returns why the snapshot is still there, naming it and its VM. Once it has succeeded, further calls and the
+    /// destructor do nothing.
+    ///
+    Error remove();
+
+    /// `remove()` for whoever did not call it. A failure is only logged.
     ///
     ~SnapshotScope();
 
@@ -71,11 +74,13 @@ public:
     const MoRef& snapshot() const noexcept { return m_snapshot; }
 
 private:
-    SnapshotScope(VimSession& session, MoRef vm, MoRef snapshot);
+    SnapshotScope(VimSession& session, MoRef vm, MoRef snapshot, std::string name);
 
     VimSession& m_session;
     MoRef m_vm;
     MoRef m_snapshot;
+    std::string m_name;
+    bool m_removed = false;
 };
 
 } // namespace VSphereSoap::Detail

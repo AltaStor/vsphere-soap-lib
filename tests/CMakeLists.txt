@@ -2,8 +2,8 @@
 # Copyright © 2026 Norvitex OÜ (AltaStor.com)
 
 # Unit tests: SOAP envelopes and faults, inventory and session handling, CBT paging, the streamOptimized VMDK
-# encoder, grain framing, disk attach and import spec building. All of them run against a scripted fake HTTP
-# transport, so no vCenter or ESXi host is needed.
+# encoder, grain framing, disk attach and import spec building. They run against a scripted fake HTTP transport, and
+# the HTTPS client against a TLS server of its own on the loopback interface, so no vCenter or ESXi host is needed.
 
 find_package(GTest 1.10 CONFIG QUIET)
 if(NOT TARGET GTest::gtest_main)
@@ -45,11 +45,13 @@ add_executable(vsphere_soap_tests
     test_snapshot_tree.cpp
     test_vsphere_client.cpp
     test_soap_disk_params.cpp
+    test_https_client.cpp
+    test_task_wait.cpp
 )
 
 # White-box: the tests drive the library's internal classes through their private headers.
 target_include_directories(vsphere_soap_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../src")
-target_link_libraries(vsphere_soap_tests PRIVATE vsphere-soap GTest::gtest_main)
+target_link_libraries(vsphere_soap_tests PRIVATE vsphere-soap GTest::gtest_main ${_vsphere_soap_boost_targets})
 if(TARGET vsphere-soap-disk)
     target_sources(vsphere_soap_tests PRIVATE test_disk_adapter.cpp)
     target_link_libraries(vsphere_soap_tests PRIVATE vsphere-soap-disk)

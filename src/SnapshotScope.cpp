@@ -122,7 +122,7 @@ Error SnapshotScope::removeIfExists(VimSession& session, const MoRef& vm, std::s
     if (!removeTask) {
         return std::move(removeTask).error();
     }
-    Result<MoRef> removeWait = waitForVimTask(session, removeTask.value());
+    Result<MoRef> removeWait = waitForVimTask(session, removeTask.value(), TaskWaitLimits::forDiskWork());
     if (!removeWait) {
         return Error(ErrorCode::IoError,
                      "failed to remove stale '" + name + "' snapshot: " + removeWait.error().message());
@@ -162,20 +162,37 @@ Result<std::unique_ptr<SnapshotScope>> SnapshotScope::create(VimSession& session
         return Error(ErrorCode::InvalidFormat, "CreateSnapshot_Task completed without a snapshot result");
     }
 
-    return std::unique_ptr<SnapshotScope>(new SnapshotScope(session, vm, std::move(snapshotResult).value()));
+    return std::unique_ptr<SnapshotScope>(new SnapshotScope(session, vm, std::move(snapshotResult).value(), std::move(name)));
 }
 
-SnapshotScope::SnapshotScope(VimSession& session, MoRef vm, MoRef snapshot)
-    : m_session(session), m_vm(std::move(vm)), m_snapshot(std::move(snapshot)) {}
+SnapshotScope::SnapshotScope(VimSession& session, MoRef vm, MoRef snapshot, std::string name)
+    : m_session(session), m_vm(std::move(vm)), m_snapshot(std::move(snapshot)), m_name(std::move(name)) {}
+
+Error SnapshotScope::remove()
+{
+    if (m_removed) {
+        return {};
+    }
+    const VimSession::IgnoreStop cleanup(m_session);
+    Error failed;
+    if (Result<MoRef> task = beginRemoveSnapshot(m_session, m_snapshot); !task) {
+        failed = std::move(task).error();
+    } else if (Result<MoRef> waited = waitForVimTask(m_session, task.value(), TaskWaitLimits::forDiskWork()); !waited) {
+        failed = std::move(waited).error();
+    }
+    if (!failed.ok()) {
+        return Error(failed.code(), "snapshot '" + m_name + "' (" + m_snapshot.value + ") of VM " + m_vm.value +
+                                        " could not be removed: " + failed.message());
+    }
+    m_removed = true;
+    return {};
+}
 
 SnapshotScope::~SnapshotScope()
 {
     try {
-        Result<MoRef> task = beginRemoveSnapshot(m_session, m_snapshot);
-        if (task) {
-            // Wait so the snapshot is actually gone before this object's caller potentially tears
-            // the whole session down.
-            (void)waitForVimTask(m_session, task.value());
+        if (const Error left = remove(); !left.ok()) {
+            logger()->error("{}", left.message());
         }
     } catch (...) {
         // Never propagate out of a destructor.

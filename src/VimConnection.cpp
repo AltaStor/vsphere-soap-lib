@@ -51,6 +51,8 @@ Result<VimConnection*> ClientConnection::get()
         return std::move(session).error();
     }
     connection->session = std::move(session).value();
+    connection->session->setStopToken(m_params.stopToken);
+    connection->session->setTaskProgress(m_params.onTaskProgress);
     m_connection = std::move(connection);
     return m_connection.get();
 }

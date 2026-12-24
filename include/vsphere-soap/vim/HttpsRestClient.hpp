@@ -17,7 +17,9 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "vsphere-soap/Result.hpp"
@@ -68,14 +70,24 @@ struct HttpResponse {
 /// the same host from one source IP is exactly the pattern connection-flood protection on a firewall,
 /// hostd, or vCenter's reverse proxy is designed to catch, and it did, in the field, as a `connect()`
 /// timeout partway through a real transfer.
-/// If a reused connection's next request fails (e.g. the server closed it after its own idle-keepalive
-/// timeout, a routine occurrence), one fresh connection is established and retried automatically;
-/// a failure on a *fresh* connection is reported as-is, not masked by another retry.
-/// Every connect/handshake/write/read individually has a bounded timeout (see the .cpp) rather than
-/// relying on the OS's own (often multi-minute) default TCP connect timeout.
+/// A connection the server closed while it was idle (a routine occurrence) is noticed before it is used again and
+/// replaced. A request on a reused connection that the server closes before it answers is sent once more on a fresh
+/// one, but only when it may reach the server twice (`RequestOptions::repeatable`), and never after a timeout: the
+/// server may be carrying it out. A failure on a *fresh* connection is reported as-is.
+/// Every connect/handshake/write/read fails once no byte has moved for its timeout, so a slow link is waited for and
+/// a dead one is not.
 ///
 class HttpsRestClient {
 public:
+    struct RequestOptions {
+        /// How long nothing may go out or come in before the request fails. Not a limit on the whole request.
+        std::chrono::milliseconds timeout{std::chrono::seconds(60)};
+        /// Whether the request does no harm when the server gets it twice.
+        bool repeatable = false;
+        /// Ends the request, with `ErrorCode::Cancelled`, within a fraction of a second of a stop.
+        std::stop_token stopToken;
+    };
+
     HttpsRestClient(const std::string& host, std::uint16_t port, bool verifyTlsCertificate);
 
     /// `pinnedThumbprint`, when non-empty, is a SHA-1 fingerprint of the peer's leaf certificate in
@@ -99,19 +111,25 @@ public:
     HttpsRestClient(HttpsRestClient&&) = delete;
     HttpsRestClient& operator=(HttpsRestClient&&) = delete;
 
+    /// The token that ends every request below that is given none of its own.
+    /// The connection of a request that was ended is closed; the next one opens another.
+    void setStopToken(std::stop_token token) { m_stopToken = std::move(token); }
+
     /// Does not throw; fails with `ErrorCode::IoError` on DNS/TCP/TLS/HTTP transport failure.
+    /// A POST counts as not repeatable, everything else as repeatable.
     Result<HttpResponse> request(HttpMethod method, const std::string& target,
                                                 const std::vector<HttpHeader>& headers,
-                                                std::string body = {}) const;
+                                                std::string_view body = {}) const;
+    Result<HttpResponse> request(HttpMethod method, const std::string& target,
+                                 const std::vector<HttpHeader>& headers, std::string_view body,
+                                 const RequestOptions& options) const;
 
     /// Like `request(HttpMethod::Put, ...)`, but streams `localFilePath`'s contents directly as
     /// the request body (Boost.Beast's `file_body`) instead of buffering the whole file into
     /// a `std::string` first; for a multi-GB upload (e.g. a whole virtual disk, to a datastore endpoint
     /// that only accepts a complete-file PUT, not a partial/ranged one), that difference is the whole
     /// point: peak memory stays at Beast's own read-buffer size, not the file size.
-    /// `timeout` overrides `request()`'s normal (60s) per-operation timeout, since a multi-GB transfer
-    /// legitimately takes far longer; it applies separately to the write and the read phases (so
-    /// the true worst case is up to ~2x `timeout`), matching `request()`'s own per-phase timeout shape.
+    /// `timeout` overrides `request()`'s normal (60s) one: how long nothing may move, as there.
     /// Fails with `ErrorCode::IoError` if `localFilePath` can't be opened, in addition to `request`'s
     /// own failure modes.
     ///
@@ -175,12 +193,20 @@ private:
 
     /// Establishes a fresh TCP+TLS connection (DNS resolve, connect, handshake, and thumbprint check if
     /// pinned).
-    Result<std::unique_ptr<Connection>> connect() const;
+    Result<std::unique_ptr<Connection>> connect(const std::stop_token& stop) const;
+
+    /// Leaves m_connection open for the next request: the one there, unless the server has closed it, or a new one.
+    Error readyConnection(bool repeatable, const std::stop_token& stop) const;
+
+    /// `send(connection)` on a ready connection, once more on a fresh one when that is due and safe.
+    template <typename Send>
+    Result<HttpResponse> overConnection(bool repeatable, const std::stop_token& stop, Send&& send) const;
 
     /// Writes `req` and reads one response over an already-connected `conn`, without shutting it down
     /// afterwards (left open for reuse).
     Result<HttpResponse> requestOnce(Connection& conn, HttpMethod method, const std::string& target,
-                                                    const std::vector<HttpHeader>& headers, std::string body) const;
+                                                    const std::vector<HttpHeader>& headers, std::string_view body,
+                                                    const RequestOptions& options) const;
 
     /// `requestOnce`'s file-streaming sibling, backing `requestPutFile()`.
     Result<HttpResponse> requestOnceFile(Connection& conn, const std::string& target,
@@ -201,6 +227,7 @@ private:
     std::string m_pinnedThumbprint;
     /// Lazily established; reused across request() calls.
     mutable std::unique_ptr<Connection> m_connection;
+    std::stop_token m_stopToken;
 };
 
 } // namespace VSphereSoap::Vim

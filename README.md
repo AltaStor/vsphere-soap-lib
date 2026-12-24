@@ -98,6 +98,15 @@ vsphere-disk import --host vc01 --user administrator@vsphere.local --in web-01.r
                     --datastore ds-01 --compute Cluster --provisioning thin
 ```
 
+## Stopping, progress and timeouts
+
+`ConnectParams::stopToken` ends waits, retries and transfers within a few seconds of a stop, with
+`ErrorCode::Cancelled`. A running vSphere task is cancelled when the server allows it and waited for in either case,
+and what undoes something (removing a snapshot, a VM or an upload) is carried out in spite of the stop.
+`onTaskProgress` is told the percentage of each task waited for, and `onSnapshotLeft` of a snapshot that could not be
+removed. A request fails when no data has moved for its timeout, however long it takes in all, and one that may have
+changed something on the server is never sent twice.
+
 ## Things that will bite you
 
 **A running VM is read through an export, which streams the whole disk.** ESXi locks every file of a running VM,

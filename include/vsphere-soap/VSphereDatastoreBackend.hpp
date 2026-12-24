@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <stop_token>
 #include <string>
 
 #include "vsphere-soap/Result.hpp"
@@ -93,6 +94,10 @@ struct VSphereDatastoreBackendParams {
     /// the correct behavior here).
     ///
     std::chrono::seconds perOperationTimeout{300};
+
+    /// Ends the upload with `ErrorCode::Cancelled` within a fraction of a second of a stop, also while the server
+    /// takes no data.
+    std::stop_token stopToken;
 };
 
 /// `virtualSizeBytes` rounded up to a whole grain, the size

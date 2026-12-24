@@ -92,7 +92,8 @@ Result<std::vector<pugi::xml_node>> vmProperties(Vim::VimSession& session, const
 }
 
 /// Starts `request` (a `_Task` method) and waits for it; returns its result MoRef.
-Result<Vim::MoRef> runTask(Vim::VimSession& session, pugi::xml_document& request, std::string_view method)
+Result<Vim::MoRef> runTask(Vim::VimSession& session, pugi::xml_document& request, std::string_view method,
+                           const TaskWaitLimits& limits = {})
 {
     auto callResult = session.call(request.document_element());
     if (!callResult) {
@@ -102,7 +103,7 @@ Result<Vim::MoRef> runTask(Vim::VimSession& session, pugi::xml_document& request
     if (task.empty()) {
         return Error(ErrorCode::InvalidFormat, std::string(method) + " response missing task MoRef");
     }
-    return waitForVimTask(session, task);
+    return waitForVimTask(session, task, limits);
 }
 
 struct Opened {
@@ -192,13 +193,14 @@ Result<VSphereSnapshotRemoval> removeSnapshot(ClientConnection& connection, cons
         return std::move(opened).error();
     }
     Vim::VimSession& session = *opened.value().session;
+    const Vim::VimSession::IgnoreStop cleanup(session);
     logger()->info("removing snapshot {} of VM {}", snapshotMoref, opened.value().vm.value);
     pugi::xml_document request = Vim::makeVimRequest("RemoveSnapshot_Task", Vim::MoRef{"VirtualMachineSnapshot",
                                                                                        snapshotMoref});
     pugi::xml_node op = request.document_element();
     op.append_child("removeChildren").text() = "false";
     op.append_child("consolidate").text() = "true";
-    if (auto removed = runTask(session, request, "RemoveSnapshot_Task"); !removed) {
+    if (auto removed = runTask(session, request, "RemoveSnapshot_Task", TaskWaitLimits::forDiskWork()); !removed) {
         return Error(removed.error().code(),
                      "removing snapshot " + snapshotMoref + " failed: " + removed.error().message());
     }
@@ -215,7 +217,7 @@ Result<VSphereSnapshotRemoval> removeSnapshot(ClientConnection& connection, cons
         logger()->warn("VM {} needs consolidation after removing snapshot {}; consolidating",
                        opened.value().vm.value, snapshotMoref);
         pugi::xml_document consolidate = Vim::makeVimRequest("ConsolidateVMDisks_Task", opened.value().vm);
-        if (auto done = runTask(session, consolidate, "ConsolidateVMDisks_Task"); !done) {
+        if (auto done = runTask(session, consolidate, "ConsolidateVMDisks_Task", TaskWaitLimits::forDiskWork()); !done) {
             return Error(done.error().code(), "snapshot " + snapshotMoref +
                                                   " was removed but consolidating the VM's disks failed: " +
                                                   done.error().message());

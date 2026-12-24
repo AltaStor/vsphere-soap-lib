@@ -12,6 +12,7 @@
 
 #include <chrono>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <vector>
 
@@ -33,9 +34,22 @@ class IHttpTransport {
 public:
     virtual ~IHttpTransport() = default;
 
+    /// Ends the requests made from now on, with `ErrorCode::Cancelled`, once `token` is stopped.
+    /// Without effect by default, which suits a test double that answers at once.
+    virtual void setStopToken(std::stop_token /*token*/) {}
+
     virtual Result<HttpResponse> request(HttpMethod method, const std::string& target,
                                                           const std::vector<HttpHeader>& headers,
                                                           std::string body = {}) = 0;
+
+    /// A POST that only reads something from the server: it may be sent again when its connection turns out to be
+    /// closed, and a stop on `stop` ends it with `ErrorCode::Cancelled`.
+    /// The default is a plain `request()`, which suits a test double.
+    virtual Result<HttpResponse> requestPostRead(const std::string& target, const std::vector<HttpHeader>& headers,
+                                                 std::string body, const std::stop_token& /*stop*/)
+    {
+        return request(HttpMethod::Post, target, headers, std::move(body));
+    }
 
     /// Like `request(HttpMethod::Put, ...)`, but streams a local file's contents as the body rather than
     /// buffering it into a `std::string` first: see `HttpsRestClient::requestPutFile()`, which this

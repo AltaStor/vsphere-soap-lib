@@ -11,6 +11,7 @@
 // response that actually failed.
 // Hand-written against the VIM operations this library needs: no gSOAP, no WSDL codegen.
 
+#include <stop_token>
 #include <string>
 #include <utility>
 
@@ -63,6 +64,12 @@ public:
     ///
     Result<pugi::xml_document> call(const pugi::xml_node& requestNode, SoapFaultInfo* faultInfo = nullptr);
 
+    /// A stop on `token` ends a call that only reads (Retrieve..., Find..., Query...) with `ErrorCode::Cancelled`.
+    /// A call that changes something is always waited for: its answer names what it made.
+    /// Such a call is also never sent twice, while a reading one is when its connection turns out to be closed.
+    void setStopToken(std::stop_token token) { m_stopToken = std::move(token); }
+    const std::stop_token& stopToken() const noexcept { return m_stopToken; }
+
     /// The vim25 API version sent with every call, `kBaselineApiVersion` until set.
     /// A session sets it to the server's `about.apiVersion` once connected.
     const std::string& apiVersion() const noexcept { return m_apiVersion; }
@@ -89,6 +96,7 @@ private:
     std::string m_apiVersion = kBaselineApiVersion;
     /// "name=value" Cookie header value; empty until captured from Set-Cookie.
     std::string m_sessionCookie;
+    std::stop_token m_stopToken;
 };
 
 /// Finds `<soapenv:Body>`'s first child by local name (ignoring whichever namespace prefix the server

@@ -219,6 +219,7 @@ Result<std::unique_ptr<VSphereFolderPutBackend>> VSphereFolderPutBackend::open(V
     auto impl = std::make_unique<Impl>();
     impl->m_transport = std::make_unique<HttpTransportAdapter>(url.host, url.port, params.verifyTlsCertificate,
                                                                 params.pinnedThumbprint);
+    impl->m_transport->setStopToken(params.stopToken);
     impl->m_putTarget = url.target;
     impl->m_sessionCookie = params.sessionCookie;
     impl->m_virtualSizeBytes = params.virtualSizeBytes;

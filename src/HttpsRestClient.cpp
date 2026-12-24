@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <system_error>
 
 #include <boost/asio/connect.hpp>
@@ -26,6 +27,7 @@
 #include <boost/beast/ssl.hpp>
 #include <boost/optional.hpp>
 
+#include <openssl/bio.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
@@ -210,32 +212,70 @@ asio::ssl::context makeSslContext(bool verifyChain)
     return ctx;
 }
 
-// Runs exactly one async operation to completion, racing it against `timeout`.
+// How the last network operation of a connection ended.
+enum class IoEnd {
+    Done,
+    Failed,   // closed by the server, reset, or an answer that is not HTTP
+    TimedOut, // no byte moved for the whole timeout
+    Stopped,  // the caller's stop token
+};
+
+// How often a running operation is looked at: the longest a stop waits.
+constexpr std::chrono::milliseconds kOperationTick{250};
+
+// A request that must not be sent twice does not go out over a connection that has been idle this long: the server
+// may be closing it right then, and a request lost that way cannot be told from one that was carried out.
+constexpr std::chrono::seconds kMaxIdleBeforeUnrepeatable{30};
+
+Error stoppedError(const std::string& host)
+{
+    return Error(ErrorCode::Cancelled, "stopped while talking to " + host);
+}
+
+// `error` of an operation as a request reports it. A stop stays a stop.
+Error ioFailure(const std::string& host, const char* what, const Error& error)
+{
+    return error.code() == ErrorCode::Cancelled ? stoppedError(host)
+                                                : makeIoError(host, 0, what + error.toString());
+}
+
+// On a connection that has served requests it is usually the server closing an idle connection: no news.
+void logRequestFailure(bool servedBefore, std::string_view what, const std::string& where, const Error& error)
+{
+    if (servedBefore || error.code() == ErrorCode::Cancelled) {
+        httpLogger()->debug("{} {} failed: {}", what, where, error.toString());
+    } else {
+        httpLogger()->warn("{} {} failed: {}", what, where, error.toString());
+    }
+}
+
+// Runs exactly one async operation on `conn` to completion.
 // `starter(handler)` must kick off one async op that calls `handler(ec)` exactly once on completion.
-// `ioc` is restart()ed here so the same Connection's io_context can be reused across many of these calls
-// (one per connect/handshake/write/read).
-// On timeout, force-closes `stream`'s lowest layer, which unblocks the pending op with an error (rather
-// than trying to "cancel" it, since that name/behavior is exactly what didn't reliably bound things when
-// left to a library's own synchronous wrapper); and returns a timeout error.
+// The operation fails when no byte has gone out or come in for `timeout`, however long it takes in all: a slow link
+// is not a dead one. It is given up within kOperationTick of a stop on `stop`.
+// `conn.end` says afterwards how it ended.
+// Either way the stream's lowest layer is closed, which unblocks the pending op with an error (rather than trying to
+// "cancel" it, since that name/behavior is exactly what didn't reliably bound things when left to a library's own
+// synchronous wrapper).
+// `conn.ioc` is restart()ed here so the same io_context can be reused across many of these calls (one per
+// connect/handshake/write/read).
 //
-template <typename Stream, typename Starter>
-Error runWithTimeout(asio::io_context& ioc, Stream& stream, std::chrono::seconds timeout,
-                             std::string_view opLabel, Starter&& starter)
+template <typename Conn, typename Starter>
+Error runBounded(Conn& conn, std::chrono::milliseconds timeout, const std::stop_token& stop, std::string_view opLabel,
+                 Starter&& starter)
 {
     const auto start = Clock::now();
-    ioc.restart();
+    if (stop.stop_requested()) {
+        conn.end = IoEnd::Stopped;
+        return Error(ErrorCode::Cancelled, "stopped");
+    }
+    conn.end = IoEnd::Done;
+    conn.ioc.restart();
 
     // Declared before starter() runs so the operation's own completion handler (below) can cancel it:
     // io_context::run() doesn't return until *every* outstanding handler has run, a pending
-    // steady_timer::async_wait() included; without this cancel(), a successful operation would still
-    // make run() block for the full `timeout` on every single call, waiting out a timer nothing needs
-    // anymore.
-    // (This is exactly the bug an earlier version of this function had: it measured correctly in
-    // a timeout-reproduction test, because the timeout and "wait for the uncancelled timer" duration
-    // were the same number by coincidence, but silently added the full timeout to every *successful*
-    // call too.)
-    //
-    asio::steady_timer timer(ioc);
+    // steady_timer::async_wait() included.
+    asio::steady_timer timer(conn.ioc);
 
     boost::system::error_code opEc;
     bool opDone = false;
@@ -245,26 +285,48 @@ Error runWithTimeout(asio::io_context& ioc, Stream& stream, std::chrono::seconds
         timer.cancel();
     });
 
-    timer.expires_after(timeout);
-    bool timedOut = false;
-    timer.async_wait([&](const boost::system::error_code& timerEc) {
-        // timerEc is operation_aborted when the op finished first and cancelled us; that's success, not
-        // a timeout.
-        if (!timerEc && !opDone) {
-            timedOut = true;
-            beast::error_code closeEc;
-            beast::get_lowest_layer(stream).close(closeEc);
+    std::uint64_t moved = conn.bytesMoved();
+    auto lastMoved = start;
+    std::function<void(const boost::system::error_code&)> look = [&](const boost::system::error_code& timerEc) {
+        // timerEc is operation_aborted when the op finished first and cancelled us.
+        if (timerEc || opDone) {
+            return;
         }
-    });
+        const auto now = Clock::now();
+        if (const std::uint64_t movedNow = conn.bytesMoved(); movedNow != moved) {
+            moved = movedNow;
+            lastMoved = now;
+        }
+        if (stop.stop_requested()) {
+            conn.end = IoEnd::Stopped;
+        } else if (now - lastMoved >= timeout) {
+            conn.end = IoEnd::TimedOut;
+        }
+        if (conn.end != IoEnd::Done) {
+            beast::error_code closeEc;
+            beast::get_lowest_layer(conn.stream).close(closeEc);
+            return;
+        }
+        timer.expires_after(std::min<Clock::duration>(kOperationTick, lastMoved + timeout - now));
+        timer.async_wait([&look](const boost::system::error_code& ec) { look(ec); });
+    };
+    timer.expires_after(std::min<Clock::duration>(kOperationTick, timeout));
+    timer.async_wait([&look](const boost::system::error_code& ec) { look(ec); });
 
-    ioc.run();
+    conn.ioc.run();
 
-    if (timedOut) {
-        httpLogger()->warn("{} timed out after {}s", opLabel, timeout.count());
-        return Error(ErrorCode::IoError,
-                     "operation timed out after " + std::to_string(timeout.count()) + "s");
+    if (conn.end == IoEnd::Stopped) {
+        httpLogger()->debug("{} given up on a stop after {:.1f}ms", opLabel, elapsedMs(start));
+        return Error(ErrorCode::Cancelled, "stopped");
+    }
+    if (conn.end == IoEnd::TimedOut) {
+        const std::string limit = timeout.count() % 1000 == 0 ? std::to_string(timeout.count() / 1000) + "s"
+                                                              : std::to_string(timeout.count()) + "ms";
+        httpLogger()->warn("{} timed out: no data for {}", opLabel, limit);
+        return Error(ErrorCode::IoError, "operation timed out: no data for " + limit);
     }
     if (opEc) {
+        conn.end = IoEnd::Failed;
         httpLogger()->debug("{} failed after {:.1f}ms: {}", opLabel, elapsedMs(start), opEc.message());
         return Error(ErrorCode::IoError, opEc.message());
     }
@@ -280,10 +342,53 @@ Error runWithTimeout(asio::io_context& ioc, Stream& stream, std::chrono::seconds
 struct HttpsRestClient::Connection {
     asio::io_context ioc;
     asio::ssl::context sslCtx;
-    // Over a plain socket, not beast::tcp_stream: timeouts come from runWithTimeout(), and tcp_stream's own
+    // Over a plain socket, not beast::tcp_stream: timeouts come from runBounded(), and tcp_stream's own
     // per-operation timer machinery capped one connection's async I/O at ~45 MiB/s on Windows (a plain
     // socket moves the same TLS stream at 250+ MiB/s).
     beast::ssl_stream<tcp::socket> stream;
+
+    // Answers read over this connection. A failure on one that has served requests is usually the server
+    // closing an idle keep-alive connection.
+    std::size_t served = 0;
+    Clock::time_point lastUsed = Clock::now();
+    IoEnd end = IoEnd::Done;     // of the last operation
+    bool answerStarted = false;  // the server has sent some of the answer to the last request
+    bool keepAlive = true;       // false once the server said it closes the connection after its answer
+
+    // Bytes TLS has taken from and handed to the socket so far.
+    std::uint64_t bytesMoved()
+    {
+        SSL* ssl = stream.native_handle();
+        BIO* in = SSL_get_rbio(ssl);
+        BIO* out = SSL_get_wbio(ssl);
+        return (in != nullptr ? BIO_number_read(in) : 0) + (out != nullptr ? BIO_number_written(out) : 0);
+    }
+
+    // Whether the server has left the connection open and silent, as it must be between two requests.
+    // Anything there to read is its goodbye.
+    bool usable()
+    {
+        if (!keepAlive || end != IoEnd::Done || !beast::get_lowest_layer(stream).is_open()) {
+            return false;
+        }
+        tcp::socket& socket = beast::get_lowest_layer(stream);
+        boost::system::error_code ec;
+        socket.non_blocking(true, ec);
+        if (ec) {
+            return false;
+        }
+        char byte = 0;
+        socket.receive(asio::buffer(&byte, 1), tcp::socket::message_peek, ec);
+        return ec == asio::error::would_block || ec == asio::error::try_again;
+    }
+
+    // The answer to a request has been read whole.
+    void answered(bool staysOpen)
+    {
+        ++served;
+        lastUsed = Clock::now();
+        keepAlive = staysOpen;
+    }
 
     explicit Connection(bool verifyChain) : sslCtx(makeSslContext(verifyChain)), stream(ioc, sslCtx) {}
 };
@@ -304,7 +409,7 @@ HttpsRestClient::HttpsRestClient(const std::string& host, std::uint16_t port, bo
 // benefit; the peer sees an abrupt close either way, same as a crashed client.
 //
 HttpsRestClient::~HttpsRestClient() = default;
-Result<std::unique_ptr<HttpsRestClient::Connection>> HttpsRestClient::connect() const
+Result<std::unique_ptr<HttpsRestClient::Connection>> HttpsRestClient::connect(const std::stop_token& stop) const
 {
     const auto start = Clock::now();
     httpLogger()->debug("connecting to {}:{} (verifyTls={}, pinned={})", m_host, m_port, m_verifyTlsCertificate,
@@ -331,21 +436,27 @@ Result<std::unique_ptr<HttpsRestClient::Connection>> HttpsRestClient::connect() 
         }
         httpLogger()->trace("resolved {}:{} to {} endpoint(s)", m_host, m_port, std::distance(endpoints.begin(), endpoints.end()));
 
-        if (auto result = runWithTimeout(conn->ioc, conn->stream, kConnectTimeout, "TCP connect", [&](auto handler) {
+        if (auto result = runBounded(*conn, kConnectTimeout, stop, "TCP connect", [&](auto handler) {
                 asio::async_connect(beast::get_lowest_layer(conn->stream), endpoints,
                                     [handler = std::move(handler)](const beast::error_code& ec, const tcp::endpoint&) {
                                         handler(ec);
                                     });
             });
             !result.ok()) {
+            if (result.code() == ErrorCode::Cancelled) {
+                return stoppedError(m_host);
+            }
             httpLogger()->warn("TCP connect to {}:{} failed: {}", m_host, m_port, result.toString());
             return makeIoError(m_host, 0, "connect: " + result.toString());
         }
 
-        if (auto result = runWithTimeout(conn->ioc, conn->stream, kConnectTimeout, "TLS handshake", [&](auto handler) {
+        if (auto result = runBounded(*conn, kConnectTimeout, stop, "TLS handshake", [&](auto handler) {
                 conn->stream.async_handshake(asio::ssl::stream_base::client, std::move(handler));
             });
             !result.ok()) {
+            if (result.code() == ErrorCode::Cancelled) {
+                return stoppedError(m_host);
+            }
             std::string reason = result.toString();
             if (const std::string problem = certificateProblem(conn->stream.native_handle());
                 verifyChain && !problem.empty()) {
@@ -381,29 +492,31 @@ Result<std::unique_ptr<HttpsRestClient::Connection>> HttpsRestClient::connect() 
 }
 
 Result<HttpResponse> HttpsRestClient::requestOnce(Connection& conn, HttpMethod method, const std::string& target,
-                                                   const std::vector<HttpHeader>& headers, std::string body) const
+                                                   const std::vector<HttpHeader>& headers, std::string_view body,
+                                                   const RequestOptions& options) const
 {
+    const std::stop_token& stop = options.stopToken;
     const auto start = Clock::now();
     httpLogger()->debug("-> {} {} ({} byte body)", methodName(method), redactNfcUrl(target), body.size());
     try {
-        auto req = std::make_shared<http::request<http::string_body>>(toBeastVerb(method), target, 11);
+        auto req = std::make_shared<http::request<http::span_body<const char>>>(toBeastVerb(method), target, 11);
         req->set(http::field::host, m_host);
         req->set(http::field::user_agent, "vsphere-soap-lib");
         for (const auto& header : headers) {
             req->set(header.name, header.value);
         }
         if (!body.empty()) {
-            req->body() = std::move(body);
+            req->body() = {body.data(), body.size()}; // the caller's bytes, which outlive the request
             req->prepare_payload();
         }
 
-        if (auto result = runWithTimeout(conn.ioc, conn.stream, kRequestTimeout, "HTTPS write", [&](auto handler) {
+        if (auto result = runBounded(conn, options.timeout, stop, "HTTPS write", [&](auto handler) {
                 http::async_write(conn.stream, *req, [req, handler = std::move(handler)](
                                                           const beast::error_code& ec, std::size_t) { handler(ec); });
             });
             !result.ok()) {
-            httpLogger()->warn("HTTPS write to {}{} failed: {}", m_host, redactNfcUrl(target), result.toString());
-            return makeIoError(m_host, 0, "HTTPS write: " + result.toString());
+            logRequestFailure(conn.served > 0, "HTTPS write to", m_host + redactNfcUrl(target), result);
+            return ioFailure(m_host, "HTTPS write: ", result);
         }
 
         // A plain http::response<string_body> read via the free async_read overload is stuck with
@@ -417,20 +530,22 @@ Result<HttpResponse> HttpsRestClient::requestOnce(Connection& conn, HttpMethod m
         // trusted endpoint (the caller-supplied vCenter/ESXi host); response size is already bounded by
         // the Range we asked for
         parser->body_limit(boost::none);
-        if (auto result = runWithTimeout(conn.ioc, conn.stream, kRequestTimeout, "HTTPS read", [&](auto handler) {
+        if (auto result = runBounded(conn, options.timeout, stop, "HTTPS read", [&](auto handler) {
                 http::async_read(conn.stream, *buffer, *parser,
                                   [buffer, parser, handler = std::move(handler)](const beast::error_code& ec,
                                                                                   std::size_t) { handler(ec); });
             });
             !result.ok()) {
-            httpLogger()->warn("HTTPS read from {}{} failed: {}", m_host, redactNfcUrl(target), result.toString());
-            return makeIoError(m_host, 0, "HTTPS read: " + result.toString());
+            conn.answerStarted = parser->got_some();
+            logRequestFailure(conn.served > 0, "HTTPS read from", m_host + redactNfcUrl(target), result);
+            return ioFailure(m_host, "HTTPS read: ", result);
         }
 
         // Deliberately no stream shutdown here; see the class doc comment: this connection stays open
         // for the next request().
 
         auto res = parser->release();
+        conn.answered(res.keep_alive());
         HttpResponse response;
         response.status = res.result_int();
         response.body = std::move(res.body());
@@ -448,34 +563,71 @@ Result<HttpResponse> HttpsRestClient::requestOnce(Connection& conn, HttpMethod m
 }
 
 Result<HttpResponse> HttpsRestClient::request(HttpMethod method, const std::string& target,
-                                               const std::vector<HttpHeader>& headers, std::string body) const
+                                               const std::vector<HttpHeader>& headers, std::string_view body) const
 {
-    if (m_connection) {
-        httpLogger()->trace("reusing existing connection to {}:{}", m_host, m_port);
-        auto result = requestOnce(*m_connection, method, target, headers, body);
+    RequestOptions options;
+    options.repeatable = method != HttpMethod::Post;
+    options.stopToken = m_stopToken;
+    return request(method, target, headers, body, options);
+}
+
+Result<HttpResponse> HttpsRestClient::request(HttpMethod method, const std::string& target,
+                                               const std::vector<HttpHeader>& headers, std::string_view body,
+                                               const RequestOptions& options) const
+{
+    return overConnection(options.repeatable, options.stopToken, [&](Connection& conn) {
+        return requestOnce(conn, method, target, headers, body, options);
+    });
+}
+
+template <typename Send>
+Result<HttpResponse> HttpsRestClient::overConnection(bool repeatable, const std::stop_token& stop, Send&& send) const
+{
+    for (bool again = false;; again = true) {
+        if (Error unavailable = readyConnection(repeatable, stop); !unavailable.ok()) {
+            return unavailable;
+        }
+        Connection& conn = *m_connection;
+        const bool reused = conn.served > 0;
+        conn.answerStarted = false;
+        auto result = send(conn);
         if (result) {
             return result;
         }
-        // A reused connection can legitimately fail if the server closed it (its own idle keep-alive
-        // timeout, or just because it felt like it) between our calls: routine, not an error worth
-        // surfacing.
-        // Drop it and fall through to connect a fresh one, exactly like the no-connection-yet case
-        // below.
-        //
-        httpLogger()->info("reused connection to {}:{} failed ({}), reconnecting", m_host, m_port,
-                        result.error().toString());
+        // Sent once more only when the server closed a connection that had been idle, before any answer, and the
+        // request may reach it twice: it could have been carried out before the connection went. A timeout is never
+        // that case, since the server may still be at work on the request.
+        const bool sendAgain = !again && reused && repeatable && conn.end == IoEnd::Failed && !conn.answerStarted;
         m_connection.reset();
+        if (!sendAgain) {
+            if (reused && result.error().code() != ErrorCode::Cancelled) {
+                httpLogger()->warn("request to {}:{} failed: {}", m_host, m_port, result.error().toString());
+            }
+            return result;
+        }
+        httpLogger()->info("{}:{} closed the connection ({}), sending the request again on a new one", m_host, m_port,
+                           result.error().toString());
     }
+}
 
-    auto connectResult = connect();
-    if (!connectResult) {
-        return std::move(connectResult).error();
+Error HttpsRestClient::readyConnection(bool repeatable, const std::stop_token& stop) const
+{
+    if (m_connection) {
+        const auto idle = Clock::now() - m_connection->lastUsed;
+        if (!m_connection->usable() || (!repeatable && idle > kMaxIdleBeforeUnrepeatable)) {
+            httpLogger()->debug("connection to {}:{} was closed or idle for {:.0f}s, opening a new one", m_host, m_port,
+                                std::chrono::duration<double>(idle).count());
+            m_connection.reset();
+        }
     }
-    m_connection = std::move(connectResult).value();
-
-    // A failure here is on a connection that was *just* established: report it as-is rather than masking
-    // it with another silent retry.
-    return requestOnce(*m_connection, method, target, headers, std::move(body));
+    if (!m_connection) {
+        auto connected = connect(stop);
+        if (!connected) {
+            return std::move(connected).error();
+        }
+        m_connection = std::move(connected).value();
+    }
+    return {};
 }
 
 Result<HttpResponse> HttpsRestClient::requestOnceFile(Connection& conn, const std::string& target,
@@ -484,6 +636,7 @@ Result<HttpResponse> HttpsRestClient::requestOnceFile(Connection& conn, const st
                                                         std::chrono::seconds timeout) const
 {
     const auto start = Clock::now();
+    const std::stop_token& stop = m_stopToken;
     try {
         beast::error_code fileEc;
         http::file_body::value_type fileBody;
@@ -502,33 +655,35 @@ Result<HttpResponse> HttpsRestClient::requestOnceFile(Connection& conn, const st
         }
         req->prepare_payload();
 
-        if (auto result = runWithTimeout(conn.ioc, conn.stream, timeout, "HTTPS file PUT write", [&](auto handler) {
+        if (auto result = runBounded(conn, timeout, stop, "HTTPS file PUT write", [&](auto handler) {
                 http::async_write(conn.stream, *req, [req, handler = std::move(handler)](
                                                           const beast::error_code& ec, std::size_t) { handler(ec); });
             });
             !result.ok()) {
             httpLogger()->warn("HTTPS file PUT write to {}{} failed: {}", m_host, redactNfcUrl(target), result.toString());
-            return makeIoError(m_host, 0, "HTTPS write: " + result.toString());
+            return ioFailure(m_host, "HTTPS write: ", result);
         }
 
         auto buffer = std::make_shared<beast::flat_buffer>();
         auto parser = std::make_shared<http::response_parser<http::string_body>>();
         // trusted endpoint; response is just a status/error body, not disk data
         parser->body_limit(boost::none);
-        if (auto result = runWithTimeout(conn.ioc, conn.stream, timeout, "HTTPS file PUT read", [&](auto handler) {
+        if (auto result = runBounded(conn, timeout, stop, "HTTPS file PUT read", [&](auto handler) {
                 http::async_read(conn.stream, *buffer, *parser,
                                   [buffer, parser, handler = std::move(handler)](const beast::error_code& ec,
                                                                                   std::size_t) { handler(ec); });
             });
             !result.ok()) {
+            conn.answerStarted = parser->got_some();
             httpLogger()->warn("HTTPS file PUT read from {}{} failed: {}", m_host, redactNfcUrl(target), result.toString());
-            return makeIoError(m_host, 0, "HTTPS read: " + result.toString());
+            return ioFailure(m_host, "HTTPS read: ", result);
         }
 
         // Deliberately no stream shutdown here; see the class doc comment: this connection stays open
         // for the next request().
 
         auto res = parser->release();
+        conn.answered(res.keep_alive());
         HttpResponse response;
         response.status = res.result_int();
         response.body = std::move(res.body());
@@ -549,24 +704,9 @@ Result<HttpResponse> HttpsRestClient::requestPutFile(const std::string& target, 
                                                         const std::string& localFilePath,
                                                         std::chrono::seconds timeout) const
 {
-    if (m_connection) {
-        httpLogger()->trace("reusing existing connection to {}:{}", m_host, m_port);
-        auto result = requestOnceFile(*m_connection, target, headers, localFilePath, timeout);
-        if (result) {
-            return result;
-        }
-        httpLogger()->info("reused connection to {}:{} failed ({}), reconnecting", m_host, m_port,
-                        result.error().toString());
-        m_connection.reset();
-    }
-
-    auto connectResult = connect();
-    if (!connectResult) {
-        return std::move(connectResult).error();
-    }
-    m_connection = std::move(connectResult).value();
-
-    return requestOnceFile(*m_connection, target, headers, localFilePath, timeout);
+    return overConnection(true, m_stopToken, [&](Connection& conn) {
+        return requestOnceFile(conn, target, headers, localFilePath, timeout);
+    });
 }
 
 Result<HttpResponse> HttpsRestClient::requestOnceStream(Connection& conn, HttpMethod method, const std::string& target,
@@ -576,6 +716,7 @@ Result<HttpResponse> HttpsRestClient::requestOnceStream(Connection& conn, HttpMe
                                                           std::optional<std::uint64_t> contentLength) const
 {
     const auto start = Clock::now();
+    const std::stop_token& stop = m_stopToken;
     httpLogger()->debug("-> {} {} ({} stream body, no local staging)", methodName(method), redactNfcUrl(target),
                      contentLength ? "Content-Length " + std::to_string(*contentLength) : std::string("chunked"));
     try {
@@ -625,8 +766,7 @@ Result<HttpResponse> HttpsRestClient::requestOnceStream(Connection& conn, HttpMe
                 return makeIoError(m_host, 0, "HTTPS write: " + lastWriteEc.message());
             }
 
-            if (auto result = runWithTimeout(
-                    conn.ioc, conn.stream, timeout, "HTTPS streamed upload write",
+            if (auto result = runBounded(conn, timeout, stop, "HTTPS streamed upload write",
                     [&](auto handler) {
                         http::async_write_some(conn.stream, sr,
                                                 [handler = std::move(handler), &lastWriteEc](beast::error_code ec,
@@ -643,27 +783,28 @@ Result<HttpResponse> HttpsRestClient::requestOnceStream(Connection& conn, HttpMe
                 // A real transport-level failure (not need_buffer, which never reaches here since it's
                 // translated to success above).
                 httpLogger()->warn("HTTPS streamed {} write to {}{} failed: {}", methodName(method), m_host, redactNfcUrl(target), result.toString());
-                return makeIoError(m_host, 0, "HTTPS write: " + result.toString());
+                return ioFailure(m_host, "HTTPS write: ", result);
             }
         }
 
         auto buffer = std::make_shared<beast::flat_buffer>();
         auto parser = std::make_shared<http::response_parser<http::string_body>>();
         parser->body_limit(boost::none); // trusted endpoint; response is just a status/error body
-        if (auto result = runWithTimeout(conn.ioc, conn.stream, timeout, "HTTPS streamed upload read", [&](auto handler) {
+        if (auto result = runBounded(conn, timeout, stop, "HTTPS streamed upload read", [&](auto handler) {
                 http::async_read(conn.stream, *buffer, *parser,
                                   [buffer, parser, handler = std::move(handler)](const beast::error_code& ec,
                                                                                   std::size_t) { handler(ec); });
             });
             !result.ok()) {
             httpLogger()->warn("HTTPS streamed {} read from {}{} failed: {}", methodName(method), m_host, redactNfcUrl(target), result.toString());
-            return makeIoError(m_host, 0, "HTTPS read: " + result.toString());
+            return ioFailure(m_host, "HTTPS read: ", result);
         }
 
         // Deliberately no stream shutdown here; see the class doc comment: this connection stays open
         // for the next request().
 
         auto res = parser->release();
+        conn.answered(res.keep_alive());
         HttpResponse response;
         response.status = res.result_int();
         response.body = std::move(res.body());
@@ -702,7 +843,7 @@ Result<HttpResponse> HttpsRestClient::requestStream(HttpMethod method, const std
                                                        std::optional<std::uint64_t> contentLength) const
 {
     // Deliberately no "retry on a fresh connection if the reused one turned out to be dead" fallback,
-    // unlike request()/requestPutFile()/requestOnceFile(): `producer` is a one-shot, non-replayable
+    // unlike request()/requestPutFile(): `producer` is a one-shot, non-replayable
     // stream (it drains a queue fed by whatever's generating the upload bytes), and a failure partway
     // through this method's write loop may already have pulled and discarded some of it; silently
     // retrying from a fresh connection would call `producer` again from wherever it now is, not from
@@ -711,12 +852,8 @@ Result<HttpResponse> HttpsRestClient::requestStream(HttpMethod method, const std
     // here is always reported as-is; the caller decides whether/how to retry the whole upload with
     // a fresh producer.
     //
-    if (!m_connection) {
-        auto connectResult = connect();
-        if (!connectResult) {
-            return std::move(connectResult).error();
-        }
-        m_connection = std::move(connectResult).value();
+    if (Error unavailable = readyConnection(false, m_stopToken); !unavailable.ok()) {
+        return unavailable;
     }
     auto result = requestOnceStream(*m_connection, method, target, headers, producer, timeout, contentLength);
     if (!result) {
@@ -733,7 +870,8 @@ Result<HttpResponse> HttpsRestClient::requestGetStream(const std::string& target
                                                        std::chrono::seconds timeout) const
 {
     // A connection of its own: a consumer that stops early leaves the rest of the body unread on it.
-    auto connectResult = connect();
+    const std::stop_token& stop = m_stopToken;
+    auto connectResult = connect(stop);
     if (!connectResult) {
         return std::move(connectResult).error();
     }
@@ -748,25 +886,25 @@ Result<HttpResponse> HttpsRestClient::requestGetStream(const std::string& target
         for (const auto& header : headers) {
             req.set(header.name, header.value);
         }
-        if (auto result = runWithTimeout(conn.ioc, conn.stream, kRequestTimeout, "HTTPS write", [&](auto handler) {
+        if (auto result = runBounded(conn, kRequestTimeout, stop, "HTTPS write", [&](auto handler) {
                 http::async_write(conn.stream, req, [handler = std::move(handler)](const beast::error_code& ec,
                                                                                    std::size_t) { handler(ec); });
             });
             !result.ok()) {
-            return makeIoError(m_host, 0, "HTTPS write: " + result.toString());
+            return ioFailure(m_host, "HTTPS write: ", result);
         }
 
         beast::flat_buffer buffer;
         http::response_parser<http::buffer_body> parser;
         parser.body_limit(boost::none);
-        if (auto result = runWithTimeout(conn.ioc, conn.stream, timeout, "HTTPS read header", [&](auto handler) {
+        if (auto result = runBounded(conn, timeout, stop, "HTTPS read header", [&](auto handler) {
                 http::async_read_header(conn.stream, buffer, parser,
                                         [handler = std::move(handler)](const beast::error_code& ec, std::size_t) {
                                             handler(ec);
                                         });
             });
             !result.ok()) {
-            return makeIoError(m_host, 0, "HTTPS read: " + result.toString());
+            return ioFailure(m_host, "HTTPS read: ", result);
         }
 
         HttpResponse response;
@@ -781,7 +919,7 @@ Result<HttpResponse> HttpsRestClient::requestGetStream(const std::string& target
         while (!parser.is_done()) {
             parser.get().body().data = chunk.data();
             parser.get().body().size = chunk.size();
-            if (auto result = runWithTimeout(conn.ioc, conn.stream, timeout, "HTTPS read body", [&](auto handler) {
+            if (auto result = runBounded(conn, timeout, stop, "HTTPS read body", [&](auto handler) {
                     http::async_read(conn.stream, buffer, parser,
                                      [handler = std::move(handler)](const beast::error_code& ec, std::size_t) {
                                          // need_buffer only means the chunk is full.
@@ -789,7 +927,7 @@ Result<HttpResponse> HttpsRestClient::requestGetStream(const std::string& target
                                      });
                 });
                 !result.ok()) {
-                return makeIoError(m_host, 0, "HTTPS read: " + result.toString());
+                return ioFailure(m_host, "HTTPS read: ", result);
             }
             const std::size_t filled = chunk.size() - parser.get().body().size;
             total += filled;

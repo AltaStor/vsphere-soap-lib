@@ -9,6 +9,8 @@
 // the new disk-attach flow's several `_Task` operations (ReconfigVM_Task, MoveDatastoreFile_Task) don't
 // grow a third near-identical copy of the same RetrievePropertiesEx polling loop.
 
+#include <chrono>
+
 #include "vsphere-soap/vim/VimSession.hpp"
 #include "vsphere-soap/vim/VimTypes.hpp"
 #include "vsphere-soap/Result.hpp"
@@ -19,13 +21,36 @@ using namespace VSphereSoap::Vim;
 
 using VSphereSoap::Result;
 
-/// Polls `Task.info.state` via the property collector with capped exponential backoff (250ms -> 5s)
-/// until it leaves "queued"/"running".
+struct TaskWaitLimits {
+    /// How long a task may stay at the same percentage.
+    std::chrono::milliseconds withoutProgress{std::chrono::minutes(10)};
+    /// The same after a stop: nobody waits for the task's work any more, only for its end.
+    std::chrono::milliseconds withoutProgressOnceStopped{std::chrono::minutes(5)};
+    /// How long the server may be out of reach. The task goes on meanwhile.
+    std::chrono::milliseconds withoutAnswer{std::chrono::minutes(2)};
+
+    /// For a task whose work grows with a disk: zeroing it, moving it, merging a snapshot into it. One percent of a
+    /// large disk on slow storage takes many minutes, and some of these tasks report no percentage at all.
+    static TaskWaitLimits forDiskWork()
+    {
+        TaskWaitLimits limits;
+        limits.withoutProgress = std::chrono::minutes(60);
+        return limits;
+    }
+};
+
+/// Polls `Task.info` via the property collector with capped exponential backoff (250ms -> 5s) until its state
+/// leaves "queued"/"running", for as long as the task makes progress (see `TaskWaitLimits`).
+/// Tells `session.taskProgress()` its percentage.
 /// Returns `info.result` (empty `MoRef` if the task had none, e.g.
 /// `RemoveSnapshot_Task`/`ReconfigVM_Task`) on "success".
-/// Fails with `ErrorCode::IoError` on "error" (message taken from `info.error.localizedMessage`) or if
-/// the task hasn't finished after 10 minutes.
+/// Fails with `ErrorCode::IoError` on "error" (message taken from `info.error.localizedMessage`) or when a limit is
+/// reached.
 ///
-Result<MoRef> waitForVimTask(VimSession& session, const MoRef& task);
+/// A stop on `session.stopToken()` cancels the task when it can be cancelled. Its end is waited for either way, so
+/// that whoever cleans up next finds nothing still at work: `ErrorCode::Cancelled` when the task then failed, its
+/// result when it had finished after all.
+///
+Result<MoRef> waitForVimTask(VimSession& session, const MoRef& task, const TaskWaitLimits& limits = {});
 
 } // namespace VSphereSoap::Detail
