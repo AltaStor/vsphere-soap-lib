@@ -401,6 +401,50 @@ TEST(StreamOptimizedVmdkEncoderTest, WriteGrainsCompressesInParallelToTheSameByt
     }
 }
 
+TEST(StreamOptimizedVmdkEncoderTest, EveryDeflateLevelStoresTheSameGrains)
+{
+    std::vector<std::byte> text(kGrainBytes);
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        text[i] = static_cast<std::byte>("the quick brown fox jumps "[(i * i / 7) % 26]);
+    }
+    std::vector<std::size_t> sizes;
+    for (int level : {1, 6, 9}) {
+        CollectingSink sink;
+        auto encoder = std::move(StreamOptimizedVmdkEncoder::create(sink.asSink(), 4 * kGrainBytes, "desc",
+                                                                    kGrainSectors, /*compressGrains=*/true,
+                                                                    /*deflateThreads=*/2, level))
+                           .value();
+        const std::vector<VmdkGrain> grains{{0, text}, {kGrainBytes, text}, {3 * kGrainBytes, text}};
+        ASSERT_TRUE(encoder.writeGrains(grains).ok());
+        ASSERT_TRUE(encoder.finish().ok());
+        sizes.push_back(sink.m_buffer.size());
+
+        std::size_t at = 2 * 512; // behind the header and the descriptor
+        for (const VmdkGrain& grain : grains) {
+            std::uint64_t lba = 0;
+            std::uint32_t size = 0;
+            std::memcpy(&lba, sink.m_buffer.data() + at, sizeof(lba));
+            std::memcpy(&size, sink.m_buffer.data() + at + sizeof(lba), sizeof(size));
+            EXPECT_EQ(lba, grain.offset / 512);
+            std::vector<std::byte> inflated(kGrainBytes);
+            uLongf length = kGrainBytes;
+            ASSERT_EQ(uncompress(reinterpret_cast<Bytef*>(inflated.data()), &length,
+                                 reinterpret_cast<const Bytef*>(sink.m_buffer.data() + at + 12), size),
+                      Z_OK);
+            EXPECT_EQ(length, kGrainBytes);
+            EXPECT_EQ(inflated, text);
+            at += (12 + size + 511) / 512 * 512;
+        }
+    }
+    EXPECT_GE(sizes[0], sizes[2]);
+
+    CollectingSink sink;
+    for (int level : {0, 10}) {
+        EXPECT_FALSE(StreamOptimizedVmdkEncoder::create(sink.asSink(), kGrainBytes, "desc", kGrainSectors, true, 0,
+                                                        level));
+    }
+}
+
 TEST(StreamOptimizedVmdkEncoderTest, WriteGrainsStillRejectsOutOfOrderGrains)
 {
     CollectingSink sink;

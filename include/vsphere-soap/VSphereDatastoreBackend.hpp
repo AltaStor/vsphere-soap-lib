@@ -88,6 +88,12 @@ struct VSphereDatastoreBackendParams {
     ///
     unsigned deflateThreads = 0;
 
+    /// zlib's level when `compressGrains` is set: 1 (fastest) to 9 (smallest).
+    /// 1 sends some more bytes than 6 for a fraction of the CPU time, which is what limits an upload over a
+    /// fast network; a higher level is for a slow one.
+    ///
+    int deflateLevel = 1;
+
     /// Bounds each individual network operation (one chunk's write, or the final response read), NOT
     /// the overall transfer, which has no timeout of its own and simply takes as long as `writeAt()`
     /// calls keep arriving (see VSphereDatastoreBackend.cpp's class-level doc comment on why that's

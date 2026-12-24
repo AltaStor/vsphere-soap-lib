@@ -83,6 +83,7 @@ public:
     /// caller-supplied grain sizes beyond that, since every call site in this project uses the default.
     ///
     static constexpr std::uint64_t kDefaultGrainSizeSectors = 128;
+    static constexpr int kDefaultDeflateLevel = 1;
 
     /// `capacityBytes` is the *logical* (guest-visible) disk size; must be a multiple of the grain size
     /// in bytes (callers own padding a source disk up to that boundary; this encoder never invents
@@ -108,14 +109,17 @@ public:
     /// tool.
     ///
     /// `deflateThreads`: how many threads writeGrains() deflates on at once (1 = one at a time); 0 uses up
-    /// to 8, and no more than the computer's CPUs.
+    /// to 8, and no more than the computer's CPUs. The threads live until the encoder is destroyed.
+    ///
+    /// `deflateLevel`: zlib's level, 1 (fastest) to 9 (smallest).
     ///
     static Result<StreamOptimizedVmdkEncoder> create(VmdkByteSink sink, std::uint64_t capacityBytes,
                                                                        std::string descriptor,
                                                                        std::uint64_t grainSizeSectors =
                                                                            kDefaultGrainSizeSectors,
                                                                        bool compressGrains = false,
-                                                                       unsigned deflateThreads = 0);
+                                                                       unsigned deflateThreads = 0,
+                                                                       int deflateLevel = kDefaultDeflateLevel);
 
     StreamOptimizedVmdkEncoder(StreamOptimizedVmdkEncoder&&) noexcept;
     StreamOptimizedVmdkEncoder& operator=(StreamOptimizedVmdkEncoder&&) noexcept;

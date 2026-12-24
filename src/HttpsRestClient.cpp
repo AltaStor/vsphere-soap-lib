@@ -204,7 +204,8 @@ asio::ssl::context makeSslContext(bool verifyChain)
     // is created from the context's state at stream-construction time, so verify_mode and trusted
     // certificates set *after* a stream already exists would silently not apply to it.
     //
-    asio::ssl::context ctx(asio::ssl::context::tlsv12_client);
+    asio::ssl::context ctx(asio::ssl::context::tls_client); // TLS 1.2 or, where the server has it, 1.3
+    SSL_CTX_set_min_proto_version(ctx.native_handle(), TLS1_2_VERSION);
     ctx.set_verify_mode(verifyChain ? asio::ssl::verify_peer : asio::ssl::verify_none);
     if (verifyChain) {
         loadTrustedCertificates(ctx);

@@ -7,10 +7,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <stop_token>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -86,20 +89,124 @@ std::uint64_t ceilDiv(std::uint64_t a, std::uint64_t b) { return (a + b - 1) / b
 /// zlib-wrapped (not raw) deflate of `data`: best-known match for what VMware's own tools produce/expect
 /// for a streamOptimized grain; see StreamOptimizedVmdkEncoder.hpp's caller-facing note.
 /// Confirmed by real ESXi uploads accepting the result.
-Result<std::vector<std::byte>> deflateGrain(std::span<const std::byte> data)
-{
-    uLongf boundLen = compressBound(static_cast<uLong>(data.size()));
-    std::vector<std::byte> out(boundLen);
-    uLongf destLen = boundLen;
-    const int rc = compress2(reinterpret_cast<Bytef*>(out.data()), &destLen,
-                              reinterpret_cast<const Bytef*>(data.data()), static_cast<uLong>(data.size()),
-                              Z_DEFAULT_COMPRESSION);
-    if (rc != Z_OK) {
-        return Error(ErrorCode::IoError, "zlib compress2 failed with code " + std::to_string(rc));
+///
+/// Keeps its zlib state from one grain to the next: setting it up anew (about 270 KiB of tables) for every
+/// 64 KiB grain costs a good part of what a low level saves.
+class GrainDeflater {
+public:
+    explicit GrainDeflater(int level) : m_level(level) {}
+    ~GrainDeflater()
+    {
+        if (m_ready) {
+            deflateEnd(&m_stream);
+        }
     }
-    out.resize(destLen);
-    return out;
-}
+    GrainDeflater(const GrainDeflater&) = delete;
+    GrainDeflater& operator=(const GrainDeflater&) = delete;
+
+    /// Replaces the contents of `out`, whose memory is used again.
+    Error deflateGrain(std::span<const std::byte> data, std::vector<std::byte>& out)
+    {
+        int rc = m_ready ? deflateReset(&m_stream) : deflateInit(&m_stream, m_level);
+        if (rc != Z_OK) {
+            return Error(ErrorCode::IoError, "zlib could not start compressing, code " + std::to_string(rc));
+        }
+        m_ready = true;
+        out.resize(deflateBound(&m_stream, static_cast<uLong>(data.size())));
+        m_stream.next_in = reinterpret_cast<Bytef*>(const_cast<std::byte*>(data.data()));
+        m_stream.avail_in = static_cast<uInt>(data.size());
+        m_stream.next_out = reinterpret_cast<Bytef*>(out.data());
+        m_stream.avail_out = static_cast<uInt>(out.size());
+        rc = ::deflate(&m_stream, Z_FINISH);
+        if (rc != Z_STREAM_END) {
+            return Error(ErrorCode::IoError, "zlib deflate failed with code " + std::to_string(rc));
+        }
+        out.resize(m_stream.total_out);
+        return {};
+    }
+
+private:
+    int m_level;
+    bool m_ready = false;
+    z_stream m_stream{};
+};
+
+/// Deflates batches of grains on the calling thread and on threads of its own, which live as long as it does.
+class DeflatePool {
+public:
+    DeflatePool(int level, std::size_t threads) : m_level(level), m_own(level)
+    {
+        m_threads.reserve(threads - 1);
+        for (std::size_t t = 1; t < threads; ++t) {
+            m_threads.emplace_back([this](std::stop_token stop) { serve(stop); });
+        }
+    }
+
+    /// `out[i]` is `grains[i]` deflated, for every grain when this succeeds.
+    Error run(std::span<const VmdkGrain> grains, std::vector<std::vector<std::byte>>& out)
+    {
+        {
+            const std::lock_guard lock(m_mutex);
+            m_grains = grains;
+            m_out = &out;
+            m_next = 0;
+            m_error = {};
+            m_busy = m_threads.size();
+            ++m_batch;
+        }
+        m_wake.notify_all();
+        work(m_own);
+        std::unique_lock lock(m_mutex);
+        m_done.wait(lock, [this] { return m_busy == 0; });
+        return m_error;
+    }
+
+private:
+    void work(GrainDeflater& deflater)
+    {
+        for (std::size_t i = m_next++; i < m_grains.size(); i = m_next++) {
+            if (Error error = deflater.deflateGrain(m_grains[i].data, (*m_out)[i]); !error.ok()) {
+                const std::lock_guard lock(m_mutex);
+                m_error = std::move(error);
+                m_next = m_grains.size();
+                return;
+            }
+        }
+    }
+
+    void serve(const std::stop_token& stop)
+    {
+        GrainDeflater deflater(m_level);
+        std::uint64_t served = 0;
+        for (;;) {
+            {
+                std::unique_lock lock(m_mutex);
+                if (!m_wake.wait(lock, stop, [&] { return m_batch != served; })) {
+                    return;
+                }
+                served = m_batch;
+            }
+            work(deflater);
+            const std::lock_guard lock(m_mutex);
+            if (--m_busy == 0) {
+                m_done.notify_one();
+            }
+        }
+    }
+
+    int m_level;
+    GrainDeflater m_own;
+    std::mutex m_mutex;
+    std::condition_variable_any m_wake;
+    std::condition_variable m_done;
+    std::uint64_t m_batch = 0;
+    std::size_t m_busy = 0; // threads that have not finished the current batch
+    std::span<const VmdkGrain> m_grains;
+    std::vector<std::vector<std::byte>>* m_out = nullptr;
+    std::atomic<std::size_t> m_next{0};
+    Error m_error;
+    std::vector<std::jthread> m_threads; // last: they end before what they use
+};
 
 } // namespace
 
@@ -109,6 +216,10 @@ public:
     std::uint64_t m_capacityBytes = 0;
     bool m_compressGrains = false;
     unsigned m_deflateThreads = 0; // 0: up to 8, no more than the CPUs
+    int m_deflateLevel = kDefaultDeflateLevel;
+    std::unique_ptr<GrainDeflater> m_deflater;       // writeGrain()'s
+    std::unique_ptr<DeflatePool> m_pool;             // writeGrains()'s, from its first batch on
+    std::vector<std::vector<std::byte>> m_compressed; // the last batch's, kept for their memory
     std::uint64_t m_grainSizeSectors = 0;
     std::uint64_t m_grainSizeBytes = 0;
     std::uint64_t m_totalGrains = 0;
@@ -265,7 +376,8 @@ Result<StreamOptimizedVmdkEncoder> StreamOptimizedVmdkEncoder::create(VmdkByteSi
                                                                           std::string descriptor,
                                                                           std::uint64_t grainSizeSectors,
                                                                           bool compressGrains,
-                                                                          unsigned deflateThreads)
+                                                                          unsigned deflateThreads,
+                                                                          int deflateLevel)
 {
     if (!sink) {
         return Error(ErrorCode::InvalidArgument, "StreamOptimizedVmdkEncoder::create: sink is required");
@@ -273,6 +385,10 @@ Result<StreamOptimizedVmdkEncoder> StreamOptimizedVmdkEncoder::create(VmdkByteSi
     if (grainSizeSectors == 0 || (grainSizeSectors & (grainSizeSectors - 1)) != 0) {
         return Error(ErrorCode::InvalidArgument, "StreamOptimizedVmdkEncoder::create: grainSizeSectors must be a "
                                                      "nonzero power of two");
+    }
+    if (deflateLevel < 1 || deflateLevel > 9) {
+        return Error(ErrorCode::InvalidArgument,
+                     "StreamOptimizedVmdkEncoder::create: deflateLevel must be between 1 and 9");
     }
     const std::uint64_t grainSizeBytes = grainSizeSectors * StreamOptimizedVmdkEncoder::kSectorSizeBytes;
     if (capacityBytes == 0 || capacityBytes % grainSizeBytes != 0) {
@@ -287,6 +403,7 @@ Result<StreamOptimizedVmdkEncoder> StreamOptimizedVmdkEncoder::create(VmdkByteSi
     impl->m_capacityBytes = capacityBytes;
     impl->m_compressGrains = compressGrains;
     impl->m_deflateThreads = deflateThreads;
+    impl->m_deflateLevel = deflateLevel;
     impl->m_grainSizeSectors = grainSizeSectors;
     impl->m_grainSizeBytes = grainSizeBytes;
     impl->m_totalGrains = capacityBytes / grainSizeBytes;
@@ -325,11 +442,14 @@ Error StreamOptimizedVmdkEncoder::writeGrain(const VmdkGrain& grain)
     if (!m_impl->m_compressGrains) {
         return m_impl->emitGrain(grain, grain.data);
     }
-    auto compressed = deflateGrain(grain.data);
-    if (!compressed) {
-        return std::move(compressed).error();
+    if (!m_impl->m_deflater) {
+        m_impl->m_deflater = std::make_unique<GrainDeflater>(m_impl->m_deflateLevel);
     }
-    return m_impl->emitGrain(grain, compressed.value());
+    m_impl->m_compressed.resize(std::max<std::size_t>(m_impl->m_compressed.size(), 1));
+    if (auto result = m_impl->m_deflater->deflateGrain(grain.data, m_impl->m_compressed[0]); !result.ok()) {
+        return result;
+    }
+    return m_impl->emitGrain(grain, m_impl->m_compressed[0]);
 }
 
 Error StreamOptimizedVmdkEncoder::writeGrains(std::span<const VmdkGrain> grains)
@@ -343,36 +463,22 @@ Error StreamOptimizedVmdkEncoder::writeGrains(std::span<const VmdkGrain> grains)
         return {};
     }
     // Deflate every grain first, each thread taking the next one not yet taken, then emit them in order.
-    std::vector<std::optional<Result<std::vector<std::byte>>>> compressed(grains.size());
-    std::atomic<std::size_t> next{0};
-    auto work = [&]() {
-        for (std::size_t i = next++; i < grains.size(); i = next++) {
-            compressed[i].emplace(deflateGrain(grains[i].data));
-        }
-    };
-    // The threads create() was given, or by default up to 8 and no more than the CPUs.
-    const std::size_t limit = m_impl->m_deflateThreads != 0
-                                  ? m_impl->m_deflateThreads
-                                  : std::min(8u, std::max(1u, std::thread::hardware_concurrency()));
-    const std::size_t threads = std::min<std::size_t>(grains.size(), limit);
-    std::vector<std::thread> pool;
-    pool.reserve(threads - 1);
-    for (std::size_t t = 1; t < threads; ++t) {
-        pool.emplace_back(work);
+    if (!m_impl->m_pool) {
+        // The threads create() was given, or by default up to 8 and no more than the CPUs.
+        const std::size_t threads = m_impl->m_deflateThreads != 0
+                                        ? m_impl->m_deflateThreads
+                                        : std::min(8u, std::max(1u, std::thread::hardware_concurrency()));
+        m_impl->m_pool = std::make_unique<DeflatePool>(m_impl->m_deflateLevel, threads);
     }
-    work();
-    for (auto& t : pool) {
-        t.join();
+    m_impl->m_compressed.resize(std::max(m_impl->m_compressed.size(), grains.size()));
+    if (auto result = m_impl->m_pool->run(grains, m_impl->m_compressed); !result.ok()) {
+        return result;
     }
     for (std::size_t i = 0; i < grains.size(); ++i) {
         if (auto result = m_impl->checkGrain(grains[i]); !result.ok()) {
             return result;
         }
-        Result<std::vector<std::byte>>& c = *compressed[i];
-        if (!c) {
-            return std::move(c).error();
-        }
-        if (auto result = m_impl->emitGrain(grains[i], c.value()); !result.ok()) {
+        if (auto result = m_impl->emitGrain(grains[i], m_impl->m_compressed[i]); !result.ok()) {
             return result;
         }
     }
