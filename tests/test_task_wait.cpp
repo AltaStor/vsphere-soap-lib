@@ -296,6 +296,31 @@ TEST_F(TaskWaitTest, AStopBeforeAnAttachRemovesTheUploadAndItsPlaceholderVm)
     EXPECT_TRUE(folderNamed);
 }
 
+// The step before the attach, the search for the target VM, fails the same way after a stop.
+TEST_F(TaskWaitTest, AStepBeforeTheAttachRemovesTheUploadOnlyAfterAStop)
+{
+    const MoRef upload{"VirtualMachine", "vm-9"};
+    const Error kept = Detail::removeUploadAfterStop(*m_session, upload, Error(ErrorCode::IoError, "no such VM"));
+    EXPECT_EQ(kept.message(), "no such VM");
+    EXPECT_EQ(count("RetrievePropertiesEx"), 0);
+    EXPECT_EQ(count("UnregisterVM"), 0);
+
+    poll(vmWithDisks(1));
+    poll(objectProperties("VirtualMachine", "vm-9",
+                          "<propSet><name>parent</name><val type=\"Datacenter\">datacenter-2</val></propSet>"));
+    poll(objectProperties("Datacenter", "datacenter-2", "<propSet><name>name</name><val>dc</val></propSet>"));
+    poll(properties({{"info.state", "success"}}));
+    m_fake.queueForOperation("UnregisterVM", soapResponse("<UnregisterVMResponse xmlns=\"urn:vim25\"/>"));
+    m_fake.queueForOperation("DeleteDatastoreFile_Task", taskStarted("DeleteDatastoreFile_Task", "task-3"));
+    std::stop_source stop;
+    stop.request_stop();
+    m_session->setStopToken(stop.get_token());
+    const Error stopped = Detail::removeUploadAfterStop(*m_session, upload, Error(ErrorCode::Cancelled, "stopped"));
+    EXPECT_EQ(stopped.code(), ErrorCode::Cancelled) << stopped.toString();
+    EXPECT_EQ(count("UnregisterVM"), 1);
+    EXPECT_EQ(count("DeleteDatastoreFile_Task"), 1);
+}
+
 // The caller named a VM that no upload made: a stop doesn't turn the refusal into its removal.
 TEST_F(TaskWaitTest, AStopBeforeAnAttachRemovesNoVmWithoutExactlyOneDisk)
 {

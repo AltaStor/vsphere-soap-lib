@@ -980,12 +980,20 @@ Result<DiskAttachResult> attachUploadedDisk(VimSession& session, const DiskAttac
 {
     UploadedPlace place;
     Result<DiskAttachResult> result = moveAndAttach(session, spec, place);
-    if (result || place.movedOut || !session.stopToken().stop_requested()) {
+    if (result || place.movedOut) {
         return result;
     }
-    logger()->info("stopped before the uploaded disk was attached ({}); removing placeholder VM {}",
-                   result.error().message(), spec.placeholderVm.value);
-    if (auto removed = removeUploaded(session, spec.placeholderVm, place.folder); !removed.ok()) {
+    return removeUploadAfterStop(session, spec.placeholderVm, std::move(result).error(), place.folder);
+}
+
+Error removeUploadAfterStop(VimSession& session, const MoRef& placeholderVm, Error cause, const std::string& folder)
+{
+    if (!session.stopToken().stop_requested()) {
+        return cause;
+    }
+    logger()->info("stopped before the uploaded disk was attached ({}); removing placeholder VM {}", cause.message(),
+                   placeholderVm.value);
+    if (auto removed = removeUploaded(session, placeholderVm, folder); !removed.ok()) {
         return Error(ErrorCode::IoError, "stopped before the uploaded disk was attached, and it could not be removed: " +
                                               removed.message());
     }

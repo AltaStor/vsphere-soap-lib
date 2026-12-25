@@ -107,6 +107,13 @@ struct DiskAttachResult {
 ///
 Result<DiskAttachResult> attachUploadedDisk(VimSession& session, const DiskAttachSpec& spec);
 
+/// For a step that failed with `cause` before the uploaded disk left its placeholder VM. After a stop, removes that VM
+/// and its folder as `attachUploadedDisk()` does, and returns what came of it. Without a stop, returns `cause` and
+/// removes nothing. An empty `folder` means that the VM hasn't been checked yet: it's then removed only if it has
+/// exactly one disk.
+[[nodiscard]] Error removeUploadAfterStop(VimSession& session, const MoRef& placeholderVm, Error cause,
+                                          const std::string& folder = {});
+
 /// The controller/unit resolution algorithm, exposed standalone (pure, no network) for unit testing over
 /// a hand-built `VimVmInfo` fixture.
 /// `placeholderDisk` is the (already-detached) disk being attached, needed only for its `capacityBytes`

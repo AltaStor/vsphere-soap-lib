@@ -46,14 +46,16 @@ Result<VSphereAttachResult> Detail::attachImportedDisk(Detail::ClientConnection&
     }
     Vim::VimSession* session = open.value()->session.get();
 
+    const Vim::MoRef placeholderVm{"VirtualMachine", spec.placeholderVmId};
     Vim::VimInventory inventory(*session);
     auto targetMorefResult = Detail::findVm(inventory, spec.targetVm, "VSphereAttachSpec::targetVm");
     if (!targetMorefResult) {
-        return std::move(targetMorefResult).error();
+        // The search for a VM by its path or UUID can be stopped as well, with the upload still in place.
+        return Detail::removeUploadAfterStop(*session, placeholderVm, std::move(targetMorefResult).error());
     }
 
     Detail::DiskAttachSpec attachSpec;
-    attachSpec.placeholderVm = Vim::MoRef{"VirtualMachine", spec.placeholderVmId};
+    attachSpec.placeholderVm = placeholderVm;
     attachSpec.targetVm = targetMorefResult.value();
     attachSpec.controller.controllerType = spec.controller.controllerType;
     attachSpec.controller.busNumber = spec.controller.busNumber;
