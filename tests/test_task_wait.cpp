@@ -242,17 +242,35 @@ TEST_F(TaskWaitTest, ASnapshotIsRemovedAfterAStopAndOneThatStaysIsNamed)
     EXPECT_EQ(count("RemoveSnapshot_Task"), 2);
 }
 
+HttpResponse objectProperties(const std::string& type, const std::string& id, const std::string& props)
+{
+    return soapResponse("<RetrievePropertiesExResponse xmlns=\"urn:vim25\"><returnval><objects><obj type=\"" + type +
+                        "\">" + id + "</obj>" + props + "</objects></returnval></RetrievePropertiesExResponse>");
+}
+
+/// The VM vm-9 in the folder "[ds] upload", with `disks` disks.
+HttpResponse vmWithDisks(int disks)
+{
+    std::string devices;
+    for (int i = 0; i < disks; ++i) {
+        const std::string number = std::to_string(i);
+        devices += "<VirtualDevice xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"VirtualDisk\">"
+                   "<key>200" + number + "</key><backing xsi:type=\"VirtualDiskFlatVer2BackingInfo\">"
+                   "<fileName>[ds] upload/disk" + number + ".vmdk</fileName></backing>"
+                   "<controllerKey>1000</controllerKey><unitNumber>" + number + "</unitNumber>"
+                   "<capacityInBytes>1048576</capacityInBytes></VirtualDevice>";
+    }
+    return objectProperties("VirtualMachine", "vm-9",
+                            "<propSet><name>name</name><val>upload</val></propSet>"
+                            "<propSet><name>config.files.vmPathName</name><val>[ds] upload/upload.vmx</val></propSet>"
+                            "<propSet><name>config.hardware.device</name><val>" + devices + "</val></propSet>");
+}
+
 // A stop before the uploaded disk has a place in its VM leaves neither the disk nor the VM it came with.
 TEST_F(TaskWaitTest, AStopBeforeAnAttachRemovesTheUploadAndItsPlaceholderVm)
 {
-    const auto answer = [](const std::string& type, const std::string& id, const std::string& props) {
-        return soapResponse("<RetrievePropertiesExResponse xmlns=\"urn:vim25\"><returnval><objects><obj type=\"" +
-                            type + "\">" + id + "</obj>" + props +
-                            "</objects></returnval></RetrievePropertiesExResponse>");
-    };
-    poll(answer("VirtualMachine", "vm-9",
-                "<propSet><name>name</name><val>upload</val></propSet>"
-                "<propSet><name>config.files.vmPathName</name><val>[ds] upload/upload.vmx</val></propSet>"));
+    const auto answer = objectProperties;
+    poll(vmWithDisks(1));
     poll(answer("VirtualMachine", "vm-9",
                 "<propSet><name>parent</name><val type=\"Datacenter\">datacenter-2</val></propSet>"));
     poll(answer("Datacenter", "datacenter-2", "<propSet><name>name</name><val>dc</val></propSet>"));
@@ -276,6 +294,29 @@ TEST_F(TaskWaitTest, AStopBeforeAnAttachRemovesTheUploadAndItsPlaceholderVm)
         folderNamed = folderNamed || request.body.find("<name>[ds] upload</name>") != std::string::npos;
     }
     EXPECT_TRUE(folderNamed);
+}
+
+// The caller named a VM that no upload made: a stop doesn't turn the refusal into its removal.
+TEST_F(TaskWaitTest, AStopBeforeAnAttachRemovesNoVmWithoutExactlyOneDisk)
+{
+    for (const int disks : {0, 2}) {
+        SCOPED_TRACE(disks);
+        m_fake.forgetOperation("RetrievePropertiesEx");
+        poll(vmWithDisks(disks));
+        std::stop_source stop;
+        stop.request_stop();
+        m_session->setStopToken(stop.get_token());
+        Detail::DiskAttachSpec spec;
+        spec.placeholderVm = MoRef{"VirtualMachine", "vm-9"};
+        spec.targetVm = MoRef{"VirtualMachine", "vm-1"};
+        auto attached = Detail::attachUploadedDisk(*m_session, spec);
+        ASSERT_FALSE(attached);
+        EXPECT_EQ(attached.error().code(), ErrorCode::IoError) << attached.error().toString();
+        EXPECT_NE(attached.error().message().find("expected exactly 1"), std::string::npos)
+            << attached.error().message();
+        EXPECT_EQ(count("UnregisterVM"), 0);
+        EXPECT_EQ(count("DeleteDatastoreFile_Task"), 0);
+    }
 }
 
 } // namespace

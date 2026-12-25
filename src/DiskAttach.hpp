@@ -102,7 +102,8 @@ struct DiskAttachResult {
 /// failures.
 /// When the session's stop token is stopped before the disk has been moved out of the placeholder's folder, the
 /// placeholder VM and its folder, the uploaded disk included, are removed and the error is `ErrorCode::Cancelled`, or
-/// `IoError` with what could not be removed. Once the disk has been moved, the rest is done in spite of a stop.
+/// `IoError` with what could not be removed. A placeholder VM without exactly one disk is never removed, stop or no
+/// stop. Once the disk has been moved, the rest is done in spite of a stop.
 ///
 Result<DiskAttachResult> attachUploadedDisk(VimSession& session, const DiskAttachSpec& spec);
 

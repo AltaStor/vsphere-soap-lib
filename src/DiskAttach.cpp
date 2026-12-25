@@ -740,17 +740,33 @@ Error removePlaceholder(VimSession& session, const MoRef& vm, const std::string&
     return {};
 }
 
-/// After a stop that left the uploaded disk with its placeholder VM: removes both.
+/// The one disk of the placeholder VM. A VM with none or several isn't one that an upload made, so it's refused.
+Result<VimDiskInfo> uploadedDiskOf(VimInventory& inventory, const MoRef& placeholderVm)
+{
+    Result<VimVmInfo> info = inventory.describeVm(placeholderVm);
+    if (!info) {
+        return std::move(info).error();
+    }
+    if (info.value().disks.size() != 1) {
+        return Error(ErrorCode::InvalidArgument, "placeholder VM " + placeholderVm.value + " has " +
+                                                       std::to_string(info.value().disks.size()) +
+                                                       " disk(s), expected exactly 1");
+    }
+    return info.value().disks.front();
+}
+
+/// After a stop that left the uploaded disk with its placeholder VM: removes both. `folder` is empty when the VM
+/// hasn't been checked yet, or was refused: then it's checked here, before anything is removed.
 Error removeUploaded(VimSession& session, const MoRef& placeholderVm, std::string folder)
 {
     const VimSession::IgnoreStop cleanup(session);
     VimInventory inventory(session);
     if (folder.empty()) {
-        auto info = inventory.describeVm(placeholderVm);
-        if (!info) {
-            return std::move(info).error();
+        auto disk = uploadedDiskOf(inventory, placeholderVm);
+        if (!disk) {
+            return std::move(disk).error();
         }
-        folder = dirOf(info.value().vmPathName);
+        folder = dirOf(disk.value().rawFileName);
     }
     auto datacenter = inventory.resolveDatacenterMoRef(placeholderVm);
     if (!datacenter) {
@@ -762,7 +778,7 @@ Error removeUploaded(VimSession& session, const MoRef& placeholderVm, std::strin
 /// Where the uploaded disk is while `attachUploadedDisk()` works on it.
 struct UploadedPlace
 {
-    std::string folder; // the placeholder VM's; empty until it has been asked for
+    std::string folder; // the placeholder VM's; empty until the VM has been checked
     bool movedOut = false;
 };
 
@@ -771,16 +787,11 @@ Result<DiskAttachResult> moveAndAttach(VimSession& session, const DiskAttachSpec
 {
     VimInventory inventory(session);
 
-    Result<VimVmInfo> placeholderInfo = inventory.describeVm(spec.placeholderVm);
-    if (!placeholderInfo) {
-        return std::move(placeholderInfo).error();
+    Result<VimDiskInfo> found = uploadedDiskOf(inventory, spec.placeholderVm);
+    if (!found) {
+        return std::move(found).error();
     }
-    if (placeholderInfo.value().disks.size() != 1) {
-        return Error(ErrorCode::InvalidArgument, "placeholder VM " + spec.placeholderVm.value + " has " +
-                                                       std::to_string(placeholderInfo.value().disks.size()) +
-                                                       " disk(s), expected exactly 1");
-    }
-    const VimDiskInfo uploadedDisk = placeholderInfo.value().disks.front();
+    const VimDiskInfo uploadedDisk = std::move(found).value();
     place.folder = dirOf(uploadedDisk.rawFileName);
 
     // Without a target VM the disk is only moved out, to desiredDatastoreDir, and stays unattached.
