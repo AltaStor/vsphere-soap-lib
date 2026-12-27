@@ -134,8 +134,13 @@ for about a minute.
 **HttpNfcLease ignores `eagerZeroedThick`.** Call `eagerZeroAllDisks()` after `complete()` when that is what was
 asked for.
 
-**Objects are not thread-safe**, though the upload backends and the lease keep-alive run threads of their own.
-Confine each object's calls to one thread.
+**Objects are not thread-safe**, though the upload backends and the lease and session keep-alives run threads of
+their own. Confine each object's calls to one thread. `VimSession::call()`, `sessionCookie()` and `renewCookie()`
+are the exception.
+
+**Sessions expire** after 30 minutes without a call by default. Calls log in again by themselves, and so do direct
+disk reads. For your own requests with a session's cookie, call `VimSession::startKeepAlive()` and take the cookie
+from `sessionCookie()` for every request.
 
 **Logging goes through `VSphereSoap::Log`.** By default, warnings and errors go to stderr as `Warning: [soap] ...`
 and `Error: [http] ...` lines. `Log::setSink()` routes every line into the tool's own logging, `Log::setLevel()`

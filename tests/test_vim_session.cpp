@@ -98,5 +98,112 @@ TEST(VimSessionTest, StaysOnBaselineWithoutUsableApiVersion)
     }
 }
 
+// The fault as ESXi and vCenter send it: the element is named after the message, its type is in xsi:type.
+HttpResponse vimFault(const std::string& type, const std::string& message)
+{
+    HttpResponse response;
+    response.status = 500;
+    response.body = "<soapenv:Envelope xmlns:soapenv=\"http://schemas.xmlsoap.org/soap/envelope/\" "
+                    "xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"><soapenv:Body><soapenv:Fault>"
+                    "<faultcode>ServerFaultCode</faultcode><faultstring>" + message + "</faultstring><detail><" + type +
+                    "Fault xmlns=\"urn:vim25\" xsi:type=\"" + type + "\"/></detail></soapenv:Fault></soapenv:Body>"
+                    "</soapenv:Envelope>";
+    return response;
+}
+
+HttpResponse loginResponse(const std::string& cookie)
+{
+    HttpResponse response = xmlResponse("<LoginResponse xmlns=\"urn:vim25\"><returnval><key>k</key></returnval>"
+                                        "</LoginResponse>");
+    response.headers.push_back({"Set-Cookie", "vmware_soap_session=\"" + cookie + "\"; Path=/; HttpOnly; Secure"});
+    return response;
+}
+
+int countOf(const FakeHttpTransport& transport, const std::string& operation)
+{
+    int count = 0;
+    for (const auto& request : transport.m_requests) {
+        count += FakeHttpTransport::operationOf(request.body) == operation ? 1 : 0;
+    }
+    return count;
+}
+
+pugi::xml_document browseRequest()
+{
+    pugi::xml_document request;
+    request.append_child("RetrievePropertiesEx").append_attribute("xmlns") = "urn:vim25";
+    return request;
+}
+
+TEST(VimSessionTest, LogsInAgainAndRetriesWhenTheSessionHasExpired)
+{
+    FakeHttpTransport transport;
+    scriptServer(transport, "<apiVersion>8.0.3.0</apiVersion>");
+    transport.forgetOperation("Login");
+    transport.queueForOperation("Login", loginResponse("first"));
+    SoapClient soap(transport, "vcenter.example.com");
+    auto session = VimSession::open(soap, "user", "pass");
+    ASSERT_TRUE(session.hasValue()) << session.error().toString();
+
+    transport.queueForOperation("RetrievePropertiesEx",
+                                vimFault("NotAuthenticated", "The session is not authenticated."));
+    transport.forgetOperation("Login"); // or the first answer comes again
+    transport.queueForOperation("Login", loginResponse("second"));
+    transport.queueForOperation("RetrievePropertiesEx",
+                                xmlResponse("<RetrievePropertiesExResponse xmlns=\"urn:vim25\"/>"));
+
+    SoapFaultInfo fault;
+    auto result = session.value()->call(browseRequest().document_element(), &fault);
+    ASSERT_TRUE(result.hasValue()) << result.error().toString();
+    EXPECT_TRUE(fault.typeName.empty());
+    EXPECT_EQ(countOf(transport, "Login"), 2);
+    EXPECT_EQ(countOf(transport, "RetrievePropertiesEx"), 2);
+
+    // The retry belongs to the new session, not to the expired one.
+    std::string cookie;
+    for (const auto& header : transport.m_requests.back().headers) {
+        cookie = header.name == "Cookie" ? header.value : cookie;
+    }
+    EXPECT_EQ(cookie, "vmware_soap_session=\"second\"");
+}
+
+TEST(VimSessionTest, GivesUpWhenTheRetryIsNotAuthenticatedEither)
+{
+    FakeHttpTransport transport;
+    scriptServer(transport, "<apiVersion>8.0.3.0</apiVersion>");
+    SoapClient soap(transport, "vcenter.example.com");
+    auto session = VimSession::open(soap, "user", "pass");
+    ASSERT_TRUE(session.hasValue()) << session.error().toString();
+
+    const HttpResponse expired = vimFault("NotAuthenticated", "The session is not authenticated.");
+    transport.queueForOperation("RetrievePropertiesEx", expired);
+    transport.forgetOperation("Login"); // or the first answer comes again
+    transport.queueForOperation("Login", loginResponse("second"));
+    transport.queueForOperation("RetrievePropertiesEx", expired);
+
+    SoapFaultInfo fault;
+    EXPECT_FALSE(session.value()->call(browseRequest().document_element(), &fault).hasValue());
+    EXPECT_EQ(fault.typeName, "NotAuthenticated");
+    EXPECT_EQ(countOf(transport, "Login"), 2);
+    EXPECT_EQ(countOf(transport, "RetrievePropertiesEx"), 2);
+}
+
+TEST(VimSessionTest, DoesNotLogInAgainForAnotherFault)
+{
+    FakeHttpTransport transport;
+    scriptServer(transport, "<apiVersion>8.0.3.0</apiVersion>");
+    SoapClient soap(transport, "vcenter.example.com");
+    auto session = VimSession::open(soap, "user", "pass");
+    ASSERT_TRUE(session.hasValue()) << session.error().toString();
+
+    transport.queueForOperation("RetrievePropertiesEx", vimFault("NoPermission", "Permission was denied."));
+
+    SoapFaultInfo fault;
+    EXPECT_FALSE(session.value()->call(browseRequest().document_element(), &fault).hasValue());
+    EXPECT_EQ(fault.typeName, "NoPermission");
+    EXPECT_EQ(countOf(transport, "Login"), 1);
+    EXPECT_EQ(countOf(transport, "RetrievePropertiesEx"), 1);
+}
+
 } // namespace
 } // namespace VSphereSoap::Detail

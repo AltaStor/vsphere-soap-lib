@@ -26,6 +26,7 @@ include(GoogleTest)
 add_executable(vsphere_soap_tests
     test_soap_client.cpp
     test_vim_session.cpp
+    test_session_renewal.cpp
     test_datastore_path.cpp
     test_datastore_browse.cpp
     test_cbt_extents.cpp

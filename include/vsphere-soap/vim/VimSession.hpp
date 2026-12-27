@@ -9,10 +9,13 @@
 // Analogous role to VimSession's namesake concept in every VIM client (govc, pyvmomi's SmartConnect,
 // ...): the thing every other VIM call is made through.
 
+#include <chrono>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <stop_token>
 #include <string>
+#include <thread>
 
 #include "vsphere-soap/vim/SoapClient.hpp"
 #include "vsphere-soap/vim/VimTypes.hpp"
@@ -80,10 +83,32 @@ public:
     /// server-side; if the call faults with `NotAuthenticated`, this re-`Login`s once and retries
     /// the same call before giving up.
     /// `faultInfo`, if non-null, is filled in when the call failed with a SOAP fault, and left alone otherwise.
+    /// Calls of several threads run one after another.
     Result<pugi::xml_document> call(const pugi::xml_node& requestNode, SoapFaultInfo* faultInfo = nullptr);
 
+    /// Makes a cheap call (`CurrentTime`) every `interval` on a thread of its own, until this session ends: a server
+    /// ends a session that made no call for its timeout, 30 minutes by default, however much is being read or
+    /// written with its cookie. One that has ended all the same is logged in again. A second start changes nothing.
+    /// Ends by itself when the server refuses the login, so that a changed password does not lock the account.
+    /// The transport must take requests from several threads, as `HttpTransportAdapter` does.
+    void startKeepAlive(std::chrono::milliseconds interval = std::chrono::minutes(5));
+    void stopKeepAlive();
+
+    /// The cookie for requests made outside this class, such as datastore reads (see `SoapClient::sessionCookie()`).
+    /// It changes when the session is logged in again. May be called from any thread.
+    std::string sessionCookie() const { return m_soap.sessionCookie(); }
+
+    /// The cookie to go on with after the server answered a request that carried `refused` with HTTP 401.
+    /// Logs in again if the session has ended, once however many threads ask. The answer is `refused` itself when
+    /// the session is alive, so the refusal has another reason. May be called from any thread.
+    Result<std::string> renewCookie(const std::string& refused);
+
     /// What ends this session's waits and the calls that only read (see `SoapClient::setStopToken()`).
-    void setStopToken(std::stop_token token) { m_soap.setStopToken(std::move(token)); }
+    void setStopToken(std::stop_token token)
+    {
+        const std::lock_guard lock(m_mutex);
+        m_soap.setStopToken(std::move(token));
+    }
     const std::stop_token& stopToken() const noexcept { return m_soap.stopToken(); }
 
     /// Told the state of every vSphere task waited for: what it does, e.g.
@@ -93,7 +118,7 @@ public:
     const TaskProgress& taskProgress() const noexcept { return m_taskProgress; }
 
     /// Keeps a stop from ending what is done during its lifetime: cleaning up is what a stop asks for.
-    /// Not for a session that other threads use at the same time.
+    /// Not for a session that other threads use at the same time, its own keep-alive aside.
     class IgnoreStop {
     public:
         explicit IgnoreStop(VimSession& session) : m_session(session), m_token(session.stopToken())
@@ -116,7 +141,13 @@ private:
 
     Error login();
     void logoutBestEffort() noexcept;
+    /// `call()` for a caller that holds `m_mutex`.
+    Result<pugi::xml_document> callLocked(const pugi::xml_node& requestNode, SoapFaultInfo* faultInfo);
 
+    std::mutex m_mutex; // the calls through m_soap, and what login() leaves behind
+    /// The cookie of the session that could not be replaced because the server refused the login, and why.
+    std::string m_deadCookie;
+    Error m_loginRefusal;
     SoapClient& m_soap;
     std::string m_username;
     std::string m_password;
@@ -131,6 +162,7 @@ private:
     bool m_loggedIn = false;
     bool m_vcenter = false;
     TaskProgress m_taskProgress;
+    std::jthread m_keepAlive;
 };
 
 } // namespace VSphereSoap::Vim
