@@ -45,7 +45,8 @@ std::string_view localName(std::string_view qualifiedName)
 // Whether `operation` only reads, so that the server may get it twice and nothing is lost when it is given up.
 bool onlyReads(std::string_view operation)
 {
-    return operation.starts_with("Retrieve") || operation.starts_with("Find") || operation.starts_with("Query");
+    return operation.starts_with("Retrieve") || operation.starts_with("Find") || operation.starts_with("Query") ||
+           operation == "CurrentTime";
 }
 
 // The VIM type of the fault in `detail`, e.g. "NotAuthenticated" for
@@ -95,8 +96,8 @@ Result<pugi::xml_document> SoapClient::call(const pugi::xml_node& requestNode, S
         {"Content-Type", "text/xml; charset=utf-8"},
         {"SOAPAction", "urn:vim25/" + m_apiVersion},
     };
-    if (!m_sessionCookie.empty()) {
-        headers.push_back({"Cookie", m_sessionCookie});
+    if (std::string cookie = sessionCookie(); !cookie.empty()) {
+        headers.push_back({"Cookie", std::move(cookie)});
     }
 
     auto responseResult = onlyReads(operation)
@@ -114,6 +115,7 @@ Result<pugi::xml_document> SoapClient::call(const pugi::xml_node& requestNode, S
 
     for (const auto& header : response.headers) {
         if (headerNameEquals(header.name, "Set-Cookie")) {
+            const std::lock_guard lock(m_cookieMutex);
             m_sessionCookie = firstCookiePair(header.value);
             break; // vSphere sets exactly one session cookie worth carrying forward.
         }

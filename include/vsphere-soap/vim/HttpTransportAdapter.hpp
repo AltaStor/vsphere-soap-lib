@@ -9,6 +9,7 @@
 // See IHttpTransport.hpp for why this seam exists.
 
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <stop_token>
 #include <string>
@@ -18,6 +19,7 @@
 
 namespace VSphereSoap::Vim {
 
+/// One connection. Threads may share it: their requests are sent one after another.
 class HttpTransportAdapter final : public IHttpTransport {
 public:
     HttpTransportAdapter(std::string host, std::uint16_t port, bool verifyTlsCertificate,
@@ -28,12 +30,14 @@ public:
                                                   const std::vector<HttpHeader>& headers,
                                                   std::string body) override
     {
+        const std::lock_guard lock(m_mutex);
         return m_client.request(method, target, headers, body);
     }
 
     Result<HttpResponse> requestPostRead(const std::string& target, const std::vector<HttpHeader>& headers,
                                          std::string body, const std::stop_token& stop) override
     {
+        const std::lock_guard lock(m_mutex);
         HttpsRestClient::RequestOptions options;
         options.repeatable = true;
         options.stopToken = stop;
@@ -46,6 +50,7 @@ public:
                                                         const std::string& localFilePath,
                                                         std::chrono::seconds timeout) override
     {
+        const std::lock_guard lock(m_mutex);
         return m_client.requestPutFile(target, headers, localFilePath, timeout);
     }
 
@@ -53,6 +58,7 @@ public:
                                                           HttpBodyChunkProducer producer, std::chrono::seconds timeout,
                                                           std::optional<std::uint64_t> contentLength) override
     {
+        const std::lock_guard lock(m_mutex);
         return m_client.requestPutStream(target, headers, std::move(producer), timeout, contentLength);
     }
 
@@ -60,6 +66,7 @@ public:
                                                            HttpBodyChunkProducer producer, std::chrono::seconds timeout,
                                                            std::optional<std::uint64_t> contentLength) override
     {
+        const std::lock_guard lock(m_mutex);
         return m_client.requestPostStream(target, headers, std::move(producer), timeout, contentLength);
     }
 
@@ -67,10 +74,12 @@ public:
                                           const HttpBodyChunkConsumer& consumer,
                                           std::chrono::seconds timeout) override
     {
+        const std::lock_guard lock(m_mutex);
         return m_client.requestGetStream(target, headers, consumer, timeout);
     }
 
 private:
+    std::mutex m_mutex;
     VSphereSoap::Vim::HttpsRestClient m_client;
 };
 

@@ -15,6 +15,7 @@
 
 #include "vsphere-soap/vim/CbtQuery.hpp"
 #include "DatastorePath.hpp"
+#include "DatastoreRange.hpp"
 #include "ExportStreamReader.hpp"
 #include "RangeReadAhead.hpp"
 #include "vsphere-soap/vim/HttpTransportAdapter.hpp"
@@ -76,7 +77,6 @@ DiskSelector DiskSelector::byDatastorePath(std::string path)
 namespace {
 
 constexpr std::uint64_t kSectorSizeBytes = 512;
-constexpr int kMaxRangeAttempts = 8; // a data read: see getRange()
 
 bool headerNameEquals(const std::string& name, std::string_view target)
 {
@@ -186,67 +186,6 @@ Result<std::pair<std::string, std::string>> resolveGetTarget(Vim::IHttpTransport
     return std::make_pair(path, query);
 }
 
-/// One ranged GET of exactly `out.size()` bytes at `offset` of the flat file at `target`. Connection failures and
-/// 5xx answers (vCenter's datastore proxy sends an empty 500 when the host behind it is overloaded) are reported to
-/// `busy` and retried with an exponential backoff, about 24 s in all; the Range header makes the request
-/// idempotent. A short body or any other status fails at once.
-Result<std::uint64_t> getRange(Vim::IHttpTransport& transport, const std::string& target, const std::string& cookie,
-                               std::uint64_t offset, std::span<std::byte> out,
-                               const Detail::RangeReadAhead::ServerBusy& busy, const std::stop_token& stop)
-{
-    const std::uint64_t want = out.size();
-    const std::uint64_t endInclusive = offset + want - 1;
-    std::vector<HttpHeader> headers{{"Range", "bytes=" + std::to_string(offset) + "-" + std::to_string(endInclusive)}};
-    if (!cookie.empty()) {
-        headers.push_back({"Cookie", cookie});
-    }
-    // 0.25, 0.5, 1, 2, 4, 8, 8 s between the attempts.
-    auto backoff = [](int attempt) {
-        return std::chrono::milliseconds(std::min(8000, 250 << std::min(attempt - 1, 5)));
-    };
-
-    for (int attempt = 1; attempt <= kMaxRangeAttempts; ++attempt) {
-        auto responseResult = transport.request(HttpMethod::Get, target, headers);
-        if (!responseResult) {
-            logger()->debug("readAt offset={} len={} attempt {}/{} failed: {}", offset, want, attempt,
-                             kMaxRangeAttempts, responseResult.error().toString());
-            if (attempt == kMaxRangeAttempts || responseResult.error().code() == ErrorCode::Cancelled) {
-                return std::move(responseResult).error();
-            }
-            busy();
-            if (!Detail::sleepUnlessStopped(backoff(attempt), stop)) {
-                return Error(ErrorCode::Cancelled, "stopped while reading " + target);
-            }
-            continue;
-        }
-
-        const auto& response = responseResult.value();
-        if (response.status == 206) {
-            if (response.body.size() != want) {
-                return Error(ErrorCode::IoError, "datastore GET " + target + " returned " +
-                                                      std::to_string(response.body.size()) + " bytes, expected " +
-                                                      std::to_string(want));
-            }
-            std::memcpy(out.data(), response.body.data(), want);
-            return want;
-        }
-        if (response.status >= 500 && response.status < 600 && attempt < kMaxRangeAttempts) {
-            logger()->debug("readAt offset={} len={} attempt {}/{} got HTTP {} ({}), retrying", offset, want, attempt,
-                             kMaxRangeAttempts, response.status, response.body.substr(0, 300));
-            busy();
-            if (!Detail::sleepUnlessStopped(backoff(attempt), stop)) {
-                return Error(ErrorCode::Cancelled, "stopped while reading " + target);
-            }
-            continue;
-        }
-        logger()->warn("readAt offset={} len={} failed: HTTP {}", offset, want, response.status);
-        return Error(ErrorCode::IoError,
-                     "datastore GET " + target + " failed: HTTP " + std::to_string(response.status));
-    }
-    return Error(ErrorCode::IoError, "datastore GET " + target + " failed after " +
-                                          std::to_string(kMaxRangeAttempts) + " attempts");
-}
-
 /// Why `params`' direct-read settings (ConnectParams::readConnections and the rest) cannot be used, or empty.
 std::string readSettingsProblem(const ConnectParams& params)
 {
@@ -275,6 +214,7 @@ public:
     {
         stopReading();
         if (m_session) {
+            m_session->stopKeepAlive();
             m_session->setStopToken({}); // what is left to do is the cleanup
         }
         m_export.reset();
@@ -374,8 +314,8 @@ public:
             m_smallReadTransport->setStopToken(m_readsEnd.get_token());
         }
         const std::uint64_t want = std::min<std::uint64_t>(out.size(), m_virtualSizeBytes - offset);
-        auto read = getRange(*m_smallReadTransport, m_getPath + "?" + m_getQuery, m_soap.sessionCookie(), offset,
-                             out.first(static_cast<std::size_t>(want)), [] {}, m_readsEnd.get_token());
+        auto read = Detail::getRange(*m_smallReadTransport, m_getPath + "?" + m_getQuery, *m_session, offset,
+                                     out.first(static_cast<std::size_t>(want)), [] {}, m_readsEnd.get_token());
         if (read) {
             m_smallReadEnd = offset + read.value();
             m_smallReadDone = true;
@@ -403,7 +343,6 @@ public:
     void startReadAhead()
     {
         const std::string target = m_getPath + "?" + m_getQuery;
-        const std::string cookie = m_soap.sessionCookie();
         const int connections = m_params.readConnections;
         Detail::RangeReadAhead::Options options;
         options.windowBytes = readWindowBytes();
@@ -414,9 +353,10 @@ public:
                 m_params.host, m_params.port, m_params.verifyTlsCertificate, m_params.pinnedThumbprint);
             const std::stop_token stop = m_readsEnd.get_token();
             transport->setStopToken(stop);
-            fetchers.push_back([transport, target, cookie, stop](std::uint64_t offset, std::span<std::byte> out,
-                                                           const Detail::RangeReadAhead::ServerBusy& busy) {
-                return getRange(*transport, target, cookie, offset, out, busy, stop);
+            fetchers.push_back([transport, target, stop, session = m_session.get()](
+                                   std::uint64_t offset, std::span<std::byte> out,
+                                   const Detail::RangeReadAhead::ServerBusy& busy) {
+                return Detail::getRange(*transport, target, *session, offset, out, busy, stop);
             });
         }
         logger()->debug("reading disk '{}' with {} connection(s), {} MiB windows, {} ahead", m_disk.key, connections,
@@ -697,6 +637,7 @@ Result<std::unique_ptr<VmwareSoapDisk>> VmwareSoapDisk::open(const ConnectParams
         }
         impl->m_getPath = std::move(targetResult.value().first);
         impl->m_getQuery = std::move(targetResult.value().second);
+        impl->m_session->startKeepAlive(); // the reads use its cookie, but make no call through it
     }
 
     logger()->info("disk '{}' opened on {} ({} bytes, {}, cbt={})", impl->m_disk.key, params.host,

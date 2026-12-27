@@ -36,6 +36,13 @@ in their newest version and a request without the header in a 2.x-era one, so ne
 
 A `NotAuthenticated` fault makes `VimSession::call()` log in again and retry once; any other fault, or a second
 `NotAuthenticated`, is returned as is. The destructor logs out on a best-effort basis.
+
+A server ends a session that has made no call for its timeout, 30 minutes by default. Direct disk reads and
+folder uploads use the session's cookie but make no call, so `VimSession::startKeepAlive()` makes a cheap one
+(`CurrentTime`) every 5 minutes while they run. A session can end all the same, when an administrator ends it or
+the server restarts: a direct read answered with HTTP 401 renews it (`renewCookie()`), once for all readers, and
+reads the same range again with the new cookie. A login that the server refuses is not tried again by either, so
+that a changed password does not lock the account. A folder upload is one long request and cannot be repeated.
 That logout invalidates the cookie at once, which is why the folder-put import keeps its session alive in an
 opaque handle until the flat extent upload is done (§7).
 

@@ -32,7 +32,10 @@ namespace VSphereSoap {
 class VSphereFolderPutSessionHandle {
 public:
     explicit VSphereFolderPutSessionHandle(std::shared_ptr<Detail::VimConnection> connection)
-        : m_connection(std::move(connection)) {}
+        : m_connection(std::move(connection))
+    {
+        m_connection->session->startKeepAlive(); // the upload makes no call through it
+    }
 
 private:
     std::shared_ptr<Detail::VimConnection> m_connection;

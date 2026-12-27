@@ -6,8 +6,10 @@
 #include "vsphere-soap/vim/VimSession.hpp"
 
 #include <string_view>
+#include <system_error>
 
 #include "SoapLog.hpp"
+#include "StopWait.hpp"
 #include "vsphere-soap/Error.hpp"
 
 namespace VSphereSoap::Vim {
@@ -110,6 +112,7 @@ VimSession::VimSession(SoapClient& soap, std::string username, std::string passw
 
 VimSession::~VimSession()
 {
+    stopKeepAlive();
     if (m_loggedIn) {
         logoutBestEffort();
     }
@@ -123,12 +126,19 @@ Error VimSession::login()
     op.append_child("userName").text() = m_username.c_str();
     op.append_child("password").text() = m_password.c_str();
 
-    auto callResult = m_soap.call(op);
+    SoapFaultInfo fault;
+    auto callResult = m_soap.call(op, &fault);
     if (!callResult) {
         logger()->warn("SOAP login as {} failed: {}", m_username, callResult.error().toString());
+        if (!fault.typeName.empty()) {
+            m_deadCookie = m_soap.sessionCookie();
+            m_loginRefusal = callResult.error();
+        }
         return std::move(callResult).error();
     }
     m_loggedIn = true;
+    m_deadCookie.clear();
+    m_loginRefusal = {};
     logger()->debug("logged in as {}", m_username);
     return {};
 }
@@ -147,6 +157,62 @@ void VimSession::logoutBestEffort() noexcept
 }
 
 Result<pugi::xml_document> VimSession::call(const pugi::xml_node& requestNode, SoapFaultInfo* faultInfo)
+{
+    const std::lock_guard lock(m_mutex);
+    return callLocked(requestNode, faultInfo);
+}
+
+void VimSession::startKeepAlive(std::chrono::milliseconds interval)
+{
+    if (m_keepAlive.joinable()) {
+        return;
+    }
+    try {
+        m_keepAlive = std::jthread([this, interval](const std::stop_token& stop) {
+            const pugi::xml_document request = makeVimRequest("CurrentTime", kServiceInstance);
+            while (Detail::sleepUnlessStopped(interval, stop)) {
+                const std::lock_guard lock(m_mutex);
+                // A failure is logged by the call; the next one tries again, as a server may be restarting.
+                if (!callLocked(request.document_element(), nullptr) && !m_loginRefusal.ok()) {
+                    logger()->warn("the server refuses to log {} in again; the session is no longer kept alive",
+                                   m_username);
+                    return;
+                }
+            }
+        });
+    } catch (const std::system_error& e) {
+        logger()->warn("the session is not kept alive: {}", e.what());
+    }
+}
+
+void VimSession::stopKeepAlive()
+{
+    m_keepAlive.request_stop();
+    if (m_keepAlive.joinable()) {
+        m_keepAlive.join();
+    }
+}
+
+Result<std::string> VimSession::renewCookie(const std::string& refused)
+{
+    const std::lock_guard lock(m_mutex);
+    if (std::string current = m_soap.sessionCookie(); current != refused) {
+        return current; // another thread was first
+    }
+    if (!m_loginRefusal.ok() && m_deadCookie == refused) {
+        return m_loginRefusal;
+    }
+    const pugi::xml_document request = makeVimRequest("CurrentTime", kServiceInstance);
+    auto alive = callLocked(request.document_element(), nullptr);
+    std::string current = m_soap.sessionCookie();
+    // A new login is what counts, even if the server then refuses the call itself.
+    if (!alive && (current == refused || !m_loginRefusal.ok())) {
+        return std::move(alive).error();
+    }
+    return current;
+}
+
+Result<pugi::xml_document> VimSession::callLocked(const pugi::xml_node& requestNode, SoapFaultInfo* faultInfo)
 {
     SoapFaultInfo fault;
     auto result = m_soap.call(requestNode, &fault);

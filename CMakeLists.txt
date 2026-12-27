@@ -186,6 +186,7 @@ add_library(vsphere-soap STATIC
     src/SnapshotScope.cpp
     src/CbtQuery.cpp
     src/DatastorePath.cpp
+    src/DatastoreRange.cpp
     src/TaskWait.cpp
     src/DiskAttach.cpp
     src/StreamOptimizedVmdkEncoder.cpp

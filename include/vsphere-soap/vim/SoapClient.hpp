@@ -11,6 +11,7 @@
 // response that actually failed.
 // Hand-written against the VIM operations this library needs: no gSOAP, no WSDL codegen.
 
+#include <mutex>
 #include <stop_token>
 #include <string>
 #include <utility>
@@ -79,8 +80,13 @@ public:
     /// until the first `call()` response carries one.
     /// Datastore HTTP GETs (VmwareSoapDisk) need the same session cookie the SOAP calls use, so this is
     /// exposed rather than duplicated.
+    /// May be read while another thread is in `call()`.
     ///
-    const std::string& sessionCookie() const noexcept { return m_sessionCookie; }
+    std::string sessionCookie() const
+    {
+        const std::lock_guard lock(m_cookieMutex);
+        return m_sessionCookie;
+    }
 
     /// The host this client connects to: what an `HttpNfcLeaseInfo.deviceUrl`'s `*` placeholder must be
     /// substituted with before it's usable (vCenter hands back device URLs addressed to the ESXi host
@@ -96,6 +102,7 @@ private:
     std::string m_apiVersion = kBaselineApiVersion;
     /// "name=value" Cookie header value; empty until captured from Set-Cookie.
     std::string m_sessionCookie;
+    mutable std::mutex m_cookieMutex;
     std::stop_token m_stopToken;
 };
 
