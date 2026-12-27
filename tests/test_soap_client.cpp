@@ -85,6 +85,47 @@ TEST(SoapClientTest, DetectsFaultAndExtractsDetailType)
     EXPECT_EQ(faultInfo.faultString, "Login failure");
 }
 
+// The body of a fault whose <detail> holds `detail`.
+HttpResponse faultWithDetail(const std::string& detail)
+{
+    return xmlResponse(500, "<soapenv:Envelope xmlns:soapenv=\"http://schemas.xmlsoap.org/soap/envelope/\" "
+                            "xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">"
+                            "<soapenv:Body><soapenv:Fault><faultcode>ServerFaultCode</faultcode>"
+                            "<faultstring>refused</faultstring><detail>" +
+                                detail + "</detail></soapenv:Fault></soapenv:Body></soapenv:Envelope>");
+}
+
+// Servers name the element after the fault message and put the type in xsi:type; the two differ by "Fault",
+// or altogether when a method declares only a base type.
+TEST(SoapClientTest, TakesTheFaultTypeFromXsiType)
+{
+    const struct {
+        const char* detail;
+        const char* typeName;
+    } cases[] = {
+        {"<NotAuthenticatedFault xmlns=\"urn:vim25\" xsi:type=\"NotAuthenticated\"/>", "NotAuthenticated"},
+        {"<RuntimeFaultFault xmlns=\"urn:vim25\" xsi:type=\"NotAuthenticated\"/>", "NotAuthenticated"},
+        {"<vim25:InvalidLoginFault xmlns:vim25=\"urn:vim25\" xsi:type=\"vim25:InvalidLogin\"/>", "InvalidLogin"},
+        {"<FileFaultFault xmlns=\"urn:vim25\" xsi:type=\"FileFault\"/>", "FileFault"},
+        {"<InvalidLogin xmlns=\"urn:vim25\"/>", "InvalidLogin"},
+        {"<InvalidLogin xmlns=\"urn:vim25\" xsi:type=\"\"/>", "InvalidLogin"},
+        {"", ""},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.detail);
+        FakeHttpTransport transport;
+        transport.queueForOperation("Foo", faultWithDetail(c.detail));
+        SoapClient client(transport, "vcenter.example.com");
+        pugi::xml_document request;
+        request.append_child("Foo").append_attribute("xmlns") = "urn:vim25";
+
+        SoapFaultInfo faultInfo;
+        ASSERT_FALSE(client.call(request.document_element(), &faultInfo).hasValue());
+        EXPECT_EQ(faultInfo.typeName, c.typeName);
+        EXPECT_EQ(faultInfo.faultString, "refused");
+    }
+}
+
 TEST(SoapClientTest, CarriesSessionCookieOnSubsequentCallsOnly)
 {
     FakeHttpTransport transport;

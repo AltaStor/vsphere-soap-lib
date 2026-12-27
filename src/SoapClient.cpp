@@ -48,6 +48,15 @@ bool onlyReads(std::string_view operation)
     return operation.starts_with("Retrieve") || operation.starts_with("Find") || operation.starts_with("Query");
 }
 
+// The VIM type of the fault in `detail`, e.g. "NotAuthenticated" for
+// <NotAuthenticatedFault xsi:type="NotAuthenticated">: the element is named after the message a method declares.
+std::string faultType(const pugi::xml_node& detail)
+{
+    const pugi::xml_node fault = detail.first_child();
+    const std::string_view type = fault.attribute("xsi:type").as_string();
+    return std::string(localName(type.empty() ? std::string_view(fault.name()) : type));
+}
+
 } // namespace
 
 pugi::xml_node soapBodyContent(const pugi::xml_document& doc)
@@ -126,10 +135,7 @@ Result<pugi::xml_document> SoapClient::call(const pugi::xml_node& requestNode, S
 
     if (localName(bodyContent.name()) == "Fault") {
         const std::string faultString = bodyContent.child("faultstring").text().as_string();
-        std::string typeName;
-        if (pugi::xml_node detailFirstChild = bodyContent.child("detail").first_child()) {
-            typeName = std::string(localName(detailFirstChild.name()));
-        }
+        const std::string typeName = faultType(bodyContent.child("detail"));
         if (faultInfo != nullptr) {
             faultInfo->typeName = typeName;
             faultInfo->faultString = faultString;

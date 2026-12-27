@@ -28,8 +28,8 @@ using VSphereSoap::Result;
 
 /// Extra detail about a `soap:Fault` response, populated by `SoapClient::call` only when the failure was
 /// a fault (not a transport error) and the caller passed a non-null `faultInfo` out-param.
-/// `typeName` is the VIM fault's concrete type (the local name of `detail`'s first child, e.g.
-/// "NotAuthenticated", "InvalidLogin", "FileNotFound"); this is how `VimSession` recognizes
+/// `typeName` is the VIM fault's concrete type (the `xsi:type` of `detail`'s first child, or its name when it
+/// has none, e.g. "NotAuthenticated", "InvalidLogin", "FileNotFound"); this is how `VimSession` recognizes
 /// a session-expiry fault worth retrying, since `Result<T>`'s `ErrorCode` is too coarse-grained to carry
 /// it.
 ///
