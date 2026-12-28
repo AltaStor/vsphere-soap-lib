@@ -63,11 +63,18 @@ Result<const VimObjectProperties*> pickOne(const std::vector<const VimObjectProp
     return matches.front();
 }
 
+// Whether `name` is `object`'s name, written as its user typed it or the way the API gives it.
+bool isNamed(const VimObjectProperties& object, const std::string& name)
+{
+    const std::string given = object.get("name");
+    return given == name || decodeEntityName(given) == name;
+}
+
 std::vector<const VimObjectProperties*> named(const std::vector<VimObjectProperties>& objects, const std::string& name)
 {
     std::vector<const VimObjectProperties*> matches;
     for (const auto& object : objects) {
-        if (object.get("name") == name) {
+        if (isNamed(object, name)) {
             matches.push_back(&object);
         }
     }
@@ -102,7 +109,7 @@ Result<VSpherePlacement> resolvePlacement(VimSession& session, const VSpherePlac
     }
     std::vector<const VimObjectProperties*> computeMatches;
     for (const auto& compute : computes.value()) {
-        const bool nameMatches = spec.computeName.empty() || compute.get("name") == spec.computeName;
+        const bool nameMatches = spec.computeName.empty() || isNamed(compute, spec.computeName);
         if (nameMatches && listContains(compute.get("datastore"), placement.datastoreId)) {
             computeMatches.push_back(&compute);
         }

@@ -15,6 +15,7 @@
 #include <gtest/gtest.h>
 
 #include "DatastoreRange.hpp"
+#include "TaskWait.hpp"
 #include "fake_http_transport.hpp"
 #include "vsphere-soap/vim/SoapClient.hpp"
 #include "vsphere-soap/vim/VimSession.hpp"
@@ -69,6 +70,18 @@ public:
         if (alive && m_refuseCalls) {
             return fault("NoPermission");
         }
+        if (operation == "RetrievePropertiesEx") {
+            ++m_propertyReads;
+            // No fault for a caller without a session, only the reason why each property is missing.
+            const std::string property =
+                alive && !m_withholdProperties
+                    ? "<propSet><name>info.state</name><val>success</val></propSet>"
+                    : "<missingSet><path>info.state</path><fault><fault xsi:type=\"NotAuthenticated\">"
+                      "<privilegeId>System.View</privilegeId></fault><localizedMessage/></fault></missingSet>";
+            return soap(200, "<RetrievePropertiesExResponse xmlns=\"urn:vim25\"><returnval><objects>"
+                             "<obj type=\"Task\">task-1</obj>" + property +
+                             "</objects></returnval></RetrievePropertiesExResponse>");
+        }
         return alive ? soap(200, "<" + operation + "Response xmlns=\"urn:vim25\"/>") : fault("NotAuthenticated");
     }
 
@@ -81,6 +94,8 @@ public:
     std::atomic<int> m_logins = 0;
     std::atomic<int> m_calls = 0; // CurrentTime
     std::atomic<int> m_reads = 0;
+    std::atomic<int> m_propertyReads = 0;
+    std::atomic<bool> m_withholdProperties = false;
     std::atomic<bool> m_refuseLogin = false;
     std::atomic<bool> m_refuseReads = false;
     std::atomic<bool> m_refuseCalls = false;
@@ -267,6 +282,27 @@ TEST_F(SessionRenewalTest, ReadersTryARefusedLoginOnce)
         ASSERT_FALSE(refused.hasValue());
         EXPECT_NE(refused.error().message().find("InvalidLogin"), std::string::npos) << refused.error().toString();
     }
+    EXPECT_EQ(m_server.m_logins, 2);
+}
+
+TEST_F(SessionRenewalTest, ATaskIsWaitedForAfterTheSessionHasEnded)
+{
+    m_server.endSession();
+    const auto start = std::chrono::steady_clock::now();
+    auto done = waitForVimTask(*m_session, MoRef{"Task", "task-1"});
+    ASSERT_TRUE(done) << done.error().toString();
+    EXPECT_LT(std::chrono::steady_clock::now() - start, 20s);
+    EXPECT_EQ(m_server.m_logins, 2);
+    EXPECT_EQ(m_server.m_propertyReads, 2);
+}
+
+TEST_F(SessionRenewalTest, PropertiesWithheldFromANewSessionTooAreAnError)
+{
+    m_server.m_withholdProperties = true;
+    const pugi::xml_document request = makeVimRequest("RetrievePropertiesEx", m_session->propertyCollector());
+    auto refused = m_session->call(request.document_element());
+    ASSERT_FALSE(refused.hasValue());
+    EXPECT_NE(refused.error().message().find("NotAuthenticated"), std::string::npos) << refused.error().toString();
     EXPECT_EQ(m_server.m_logins, 2);
 }
 

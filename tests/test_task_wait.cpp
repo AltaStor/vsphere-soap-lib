@@ -168,6 +168,17 @@ TEST_F(TaskWaitTest, AStopWaitsForATaskThatCannotBeCancelled)
     EXPECT_EQ(count("CancelTask"), 0);
 }
 
+TEST_F(TaskWaitTest, ATaskWhoseStateIsNotGivenIsNotWaitedForAsIfItRan)
+{
+    poll(properties({}));
+    TaskWaitLimits limits;
+    limits.withoutAnswer = 600ms;
+    limits.withoutProgress = 1h;
+    auto done = Detail::waitForVimTask(*m_session, m_task, limits);
+    ASSERT_FALSE(done);
+    EXPECT_NE(done.error().message().find("no state"), std::string::npos) << done.error().toString();
+}
+
 TEST_F(TaskWaitTest, ALostConnectionIsAskedAgainForAWhile)
 {
     // Nothing is scripted, so every question fails like a lost connection.

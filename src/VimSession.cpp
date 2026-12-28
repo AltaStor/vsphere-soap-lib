@@ -42,6 +42,22 @@ bool isApiVersion(std::string_view version)
     return !expectDigit;
 }
 
+// Whether the properties asked for are missing because the session has ended: RetrievePropertiesEx answers a caller
+// that is not logged in without a fault, and gives NotAuthenticated as the reason of each property left out.
+bool answersNobody(const pugi::xml_document& response)
+{
+    const pugi::xml_node result = returnval(soapBodyContent(response));
+    for (pugi::xml_node object = result.child("objects"); object; object = object.next_sibling("objects")) {
+        for (pugi::xml_node missing = object.child("missingSet"); missing; missing = missing.next_sibling("missingSet")) {
+            const std::string_view type = missing.child("fault").child("fault").attribute("xsi:type").as_string();
+            if (type.substr(type.find(':') + 1) == "NotAuthenticated") {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 Result<std::unique_ptr<VimSession>> VimSession::open(SoapClient& soap, std::string username, std::string password)
@@ -216,10 +232,10 @@ Result<pugi::xml_document> VimSession::callLocked(const pugi::xml_node& requestN
 {
     SoapFaultInfo fault;
     auto result = m_soap.call(requestNode, &fault);
-    if (result) {
+    if (result && !answersNobody(result.value())) {
         return result;
     }
-    if (fault.typeName != "NotAuthenticated") {
+    if (!result && fault.typeName != "NotAuthenticated") {
         if (faultInfo != nullptr) {
             *faultInfo = std::move(fault);
         }
@@ -231,7 +247,12 @@ Result<pugi::xml_document> VimSession::callLocked(const pugi::xml_node& requestN
     if (!reloginResult.ok()) {
         return reloginResult;
     }
-    return m_soap.call(requestNode, faultInfo);
+    auto again = m_soap.call(requestNode, faultInfo);
+    if (again && answersNobody(again.value())) {
+        return Error(ErrorCode::IoError, std::string("the server does not accept the new session for ") +
+                                             requestNode.name() + " (NotAuthenticated)");
+    }
+    return again;
 }
 
 } // namespace VSphereSoap::Vim

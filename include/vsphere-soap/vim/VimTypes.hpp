@@ -10,6 +10,7 @@
 // VIM-agnostic (it just POSTs envelopes and detects faults).
 
 #include <string>
+#include <string_view>
 
 #include <pugixml.hpp>
 
@@ -41,5 +42,12 @@ MoRef parseMoRef(pugi::xml_node node);
 /// `soap:Body`'s response element -> its `<returnval>` child, the shape every VIM response wraps its
 /// actual payload in.
 pugi::xml_node returnval(pugi::xml_node responseElement);
+
+/// A managed entity's name as its user typed it. The API gives and takes '%', '/' and '\\' in the name of a VM,
+/// a folder, a datacenter and so on as "%25", "%2f" and "%5c"; every other character stands for itself.
+std::string decodeEntityName(std::string_view name);
+
+/// The other way round: `name` as the API takes it, so that "50%25" is not read as "50%".
+std::string encodeEntityName(std::string_view name);
 
 } // namespace VSphereSoap::Vim

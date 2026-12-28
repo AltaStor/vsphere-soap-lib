@@ -256,7 +256,7 @@ void parseObjectContentInto(pugi::xml_node objectContent, VimVmInfo& info)
         const pugi::xml_node val = prop.child("val");
 
         if (name == "name") {
-            info.name = val.text().as_string();
+            info.name = decodeEntityName(val.text().as_string());
         } else if (name == "runtime.powerState") {
             info.powerState = parsePowerState(val.text().as_string());
         } else if (name == "runtime.host") {
@@ -827,8 +827,12 @@ Result<std::vector<VimObjectProperties>> VimInventory::listObjects(const std::st
         VimObjectProperties object;
         object.moref = parseMoRef(objectContent.child("obj"));
         for (pugi::xml_node prop = objectContent.child("propSet"); prop; prop = prop.next_sibling("propSet")) {
-            object.properties.emplace_back(prop.child("name").text().as_string(),
-                                           flattenPropertyValue(prop.child("val")));
+            std::string path = prop.child("name").text().as_string();
+            std::string value = flattenPropertyValue(prop.child("val"));
+            if (path == "name" && type == "VirtualMachine") {
+                value = decodeEntityName(value);
+            }
+            object.properties.emplace_back(std::move(path), std::move(value));
         }
         if (!object.moref.empty()) {
             objects.push_back(std::move(object));

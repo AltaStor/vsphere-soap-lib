@@ -84,6 +84,11 @@ Result<std::vector<std::string>> VSphereClient::findVmsByName(const std::string&
     return Detail::findVmsByName(m_impl->m_connection, name);
 }
 
+Result<VSphereDiskFiles> VSphereClient::describeDiskFiles(const VmLocator& vm)
+{
+    return Detail::describeDiskFiles(m_impl->m_connection, vm);
+}
+
 Result<std::vector<VSphereSnapshotInfo>> VSphereClient::listSnapshots(const VmLocator& vm)
 {
     return Detail::listSnapshots(m_impl->m_connection, vm);
