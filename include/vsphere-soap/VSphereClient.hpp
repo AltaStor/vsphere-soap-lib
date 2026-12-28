@@ -22,6 +22,7 @@
 
 #include "vsphere-soap/Result.hpp"
 #include "vsphere-soap/VSphereChangeTracking.hpp"
+#include "vsphere-soap/VSphereDatastoreBrowse.hpp"
 #include "vsphere-soap/VSphereDiskImport.hpp"
 #include "vsphere-soap/VSphereFolderPutImport.hpp"
 #include "vsphere-soap/VSphereImportSession.hpp"
@@ -86,6 +87,10 @@ public:
     Result<std::string> findVmMoref(const VmLocator& vm);
     /// The morefs of every VM named `name` (names are not unique on vCenter): one ContainerView read.
     Result<std::vector<std::string>> findVmsByName(const std::string& name);
+
+    /// The files behind the VM's disks and when they last changed (see VSphereDiskFiles): one search for each
+    /// folder that holds some. A folder that cannot be searched only leaves the times of its files empty.
+    Result<VSphereDiskFiles> describeDiskFiles(const VmLocator& vm);
 
     /// The VM's snapshots, parents before children (see VSphereSnapshots.hpp); empty when it has none.
     Result<std::vector<VSphereSnapshotInfo>> listSnapshots(const VmLocator& vm);

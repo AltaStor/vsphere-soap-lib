@@ -39,6 +39,25 @@ struct DatastoreFolder {
 Result<std::optional<std::vector<DatastoreFolder>>> listDatastoreFolders(const ConnectParams& params,
                                                                          const std::string& path);
 
+/// The file that holds a VM disk's data, as `VSphereClient::describeDiskFiles()` found it.
+struct VSphereDiskFile {
+    std::string key;           ///< The disk's device key, e.g. "2000".
+    std::string datastorePath; ///< "[datastore1] vm/vm-flat.vmdk"; empty for a disk without a datastore file.
+    bool hasDeltas = false;    ///< The disk is on a snapshot: its data are in more files than this one.
+    /// When the file last changed, as the server writes it. Compare it only with another one of the same file.
+    /// Empty when the datastore lists no such file or cannot be browsed.
+    std::string modified;
+};
+
+/// What tells whether the disks of a powered-off VM were written between two looks.
+/// The time of a disk's file does not move while the VM runs, but it has moved once the VM is off again if the
+/// guest wrote to that disk. So the disks are as they were when `powerState` is "poweredOff" at the second look
+/// and every `modified` is the same. Taking and removing a snapshot of a powered-off VM moves no time.
+struct VSphereDiskFiles {
+    std::string powerState; ///< "poweredOn", "poweredOff", "suspended" or "unknown"
+    std::vector<VSphereDiskFile> disks;
+};
+
 /// Splits a datastore folder path into {datastore name, path inside it}: "[ds] a/b" and "ds/a/b" give
 /// {"ds", "a/b"}, "[ds]" and "ds" give {"ds", ""}. Backslashes become slashes, and slashes at either end of
 /// the inner path are dropped. `std::nullopt` when no datastore name can be read. Pure.

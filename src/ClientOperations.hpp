@@ -16,6 +16,7 @@
 
 #include "VimConnection.hpp"
 #include "vsphere-soap/Result.hpp"
+#include "vsphere-soap/VSphereDatastoreBrowse.hpp"
 #include "vsphere-soap/VSphereDiskImport.hpp"
 #include "vsphere-soap/VSphereFolderPutImport.hpp"
 #include "vsphere-soap/VSphereImportSession.hpp"
@@ -59,6 +60,9 @@ Result<std::vector<DiskExtent>> queryChangedDiskAreas(ClientConnection& connecti
                                                       const std::string& snapshotMoref,
                                                       const std::string& deviceKey, const std::string& changeId,
                                                       std::uint64_t capacityBytes);
+
+// VSphereDatastoreBrowse.cpp
+Result<VSphereDiskFiles> describeDiskFiles(ClientConnection& connection, const PublicVmLocator& vm);
 
 // VSpherePlacement.cpp
 Result<VSpherePlacement> resolvePlacement(ClientConnection& connection, const VSpherePlacementSpec& spec);

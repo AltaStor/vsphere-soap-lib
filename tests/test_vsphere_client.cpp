@@ -14,6 +14,7 @@
 #include "vsphere-soap/VSphereClient.hpp"
 #include "vsphere-soap/VSphereFolderPutImport.hpp"
 #include "vsphere-soap/VSphereVmNetworkInfo.hpp"
+#include "vsphere-soap/vim/VimTypes.hpp"
 
 namespace VSphereSoap {
 namespace {
@@ -25,7 +26,8 @@ HttpResponse soapResponse(const std::string& responseElement)
 {
     HttpResponse response;
     response.status = 200;
-    response.body = "<soapenv:Envelope xmlns:soapenv=\"http://schemas.xmlsoap.org/soap/envelope/\">"
+    response.body = "<soapenv:Envelope xmlns:soapenv=\"http://schemas.xmlsoap.org/soap/envelope/\" "
+                    "xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">"
                     "<soapenv:Body>" +
                     responseElement + "</soapenv:Body></soapenv:Envelope>";
     return response;
@@ -108,6 +110,7 @@ protected:
                          "<propertyCollector type=\"PropertyCollector\">propertyCollector</propertyCollector>"
                          "<searchIndex type=\"SearchIndex\">SearchIndex</searchIndex>"
                          "<sessionManager type=\"SessionManager\">SessionManager</sessionManager>"
+                         "<viewManager type=\"ViewManager\">ViewManager</viewManager>"
                          "</returnval></RetrieveServiceContentResponse>"));
         m_fake.queueForOperation("Login",
                                  soapResponse("<LoginResponse xmlns=\"urn:vim25\"><returnval><key>k</key>"
@@ -192,6 +195,112 @@ TEST_F(VSphereClientTest, FreeFunctionLogsInAndOutOncePerCall)
     EXPECT_EQ(count("Login"), 2);
     EXPECT_EQ(count("Logout"), 2);
     EXPECT_EQ(m_connectionsOpened, 2);
+}
+
+TEST_F(VSphereClientTest, NamesOfVmsAreGivenAsTheirUserTypedThem)
+{
+    scriptLogin();
+    m_fake.queueForOperation("CreateContainerView",
+                             soapResponse("<CreateContainerViewResponse xmlns=\"urn:vim25\"><returnval "
+                                          "type=\"ContainerView\">v</returnval></CreateContainerViewResponse>"));
+    m_fake.queueForOperation("RetrievePropertiesEx",
+                             objectResponse("VirtualMachine", "vm-42", prop("name", "50%25 a%2fb%5cc")));
+    auto client = VSphereClient::open(m_params);
+    ASSERT_TRUE(client) << client.error().toString();
+    auto found = client.value()->findVmsByName("50% a/b\\c");
+    ASSERT_TRUE(found) << found.error().toString();
+    EXPECT_EQ(found.value(), std::vector<std::string>{"vm-42"});
+}
+
+TEST(EntityNameTest, RoundTripsTheThreeEscapedCharactersAndLeavesTheRest)
+{
+    EXPECT_EQ(Vim::decodeEntityName("50%25 a%2Fb%5Cc"), "50% a/b\\c");
+    EXPECT_EQ(Vim::decodeEntityName("100% %41 %"), "100% %41 %");
+    EXPECT_EQ(Vim::decodeEntityName("%252f"), "%2f");
+    for (const std::string name : {"plain", "50%", "%25", "a%2fb", "a/b\\c", "\xd0\x9f%"}) {
+        EXPECT_EQ(Vim::decodeEntityName(Vim::encodeEntityName(name)), name);
+    }
+}
+
+// A VM with two disks in one folder, the second on a snapshot, as the calls of describeDiskFiles() ask for it.
+class DiskFilesTest : public VSphereClientTest {
+protected:
+    // The answers to the calls between the login and the end of the search.
+    void scriptUntilSearch(const std::string& stateBefore)
+    {
+        const auto disk = [](const std::string& key, const std::string& file, const std::string& parent) {
+            return "<VirtualDevice xsi:type=\"VirtualDisk\"><key>" + key + "</key><backing><fileName>[ds one] web01/" +
+                   file + "</fileName>" + parent + "</backing></VirtualDevice>";
+        };
+        read("VirtualMachine", prop("runtime.powerState", stateBefore));
+        read("VirtualMachine",
+             prop("runtime.powerState", stateBefore) +
+                 prop("config.hardware.device",
+                      disk("2000", "web01.vmdk", "") +
+                          disk("2001", "web01_1-000001.vmdk",
+                               "<parent><fileName>[ds one] web01/web01_1.vmdk</fileName></parent>")));
+        read("Datastore", prop("name", "ds one") + prop("browser", "browser-1"));
+        read("Task", prop("info.state", "success"));
+    }
+    void read(const std::string& type, const std::string& props)
+    {
+        m_fake.queueForOperation("RetrievePropertiesEx", objectResponse(type, "x", props));
+    }
+    void SetUp() override
+    {
+        VSphereClientTest::SetUp();
+        scriptLogin();
+        m_fake.queueForOperation("CreateContainerView",
+                                 soapResponse("<CreateContainerViewResponse xmlns=\"urn:vim25\"><returnval "
+                                              "type=\"ContainerView\">v</returnval></CreateContainerViewResponse>"));
+        m_fake.queueForOperation("SearchDatastore_Task",
+                                 soapResponse("<SearchDatastore_TaskResponse xmlns=\"urn:vim25\"><returnval "
+                                              "type=\"Task\">task-1</returnval></SearchDatastore_TaskResponse>"));
+    }
+};
+
+TEST_F(DiskFilesTest, GivesTheTimeOfEveryDisksFileFromOneSearch)
+{
+    scriptUntilSearch("poweredOff");
+    read("Task", prop("info.result",
+                      "<file><path>web01-flat.vmdk</path><modification>2026-01-02T03:04:05Z</modification></file>"
+                      "<file><path>other-flat.vmdk</path><modification>2020-01-01T00:00:00Z</modification></file>"));
+    read("VirtualMachine", prop("runtime.powerState", "poweredOff"));
+
+    auto client = VSphereClient::open(m_params);
+    ASSERT_TRUE(client) << client.error().toString();
+    auto files = client.value()->describeDiskFiles(m_vm);
+    ASSERT_TRUE(files) << files.error().toString();
+    EXPECT_EQ(files.value().powerState, "poweredOff");
+    ASSERT_EQ(files.value().disks.size(), 2u);
+    EXPECT_EQ(files.value().disks[0].key, "2000");
+    EXPECT_EQ(files.value().disks[0].datastorePath, "[ds one] web01/web01-flat.vmdk");
+    EXPECT_EQ(files.value().disks[0].modified, "2026-01-02T03:04:05Z");
+    EXPECT_FALSE(files.value().disks[0].hasDeltas);
+    EXPECT_TRUE(files.value().disks[1].hasDeltas);
+    EXPECT_EQ(files.value().disks[1].modified, "");
+    EXPECT_EQ(count("SearchDatastore_Task"), 1);
+    for (const auto& request : m_fake.m_requests) {
+        if (FakeHttpTransport::operationOf(request.body) == "SearchDatastore_Task") {
+            EXPECT_NE(request.body.find("<datastorePath>[ds one] web01</datastorePath>"), std::string::npos);
+            EXPECT_NE(request.body.find("<modification>true</modification>"), std::string::npos) << request.body;
+        }
+    }
+}
+
+TEST_F(DiskFilesTest, AVmThatRanBeforeOrAfterTheSearchIsNotOff)
+{
+    for (const bool before : {true, false}) {
+        m_fake.forgetOperation("RetrievePropertiesEx");
+        scriptUntilSearch(before ? "poweredOn" : "poweredOff");
+        read("Task", prop("info.result", ""));
+        read("VirtualMachine", prop("runtime.powerState", before ? "poweredOff" : "poweredOn"));
+        auto client = VSphereClient::open(m_params);
+        ASSERT_TRUE(client) << client.error().toString();
+        auto files = client.value()->describeDiskFiles(m_vm);
+        ASSERT_TRUE(files) << files.error().toString();
+        EXPECT_EQ(files.value().powerState, "poweredOn") << "before: " << before;
+    }
 }
 
 TEST_F(VSphereClientTest, FreeFunctionRejectsEmptyLocatorWithoutConnecting)

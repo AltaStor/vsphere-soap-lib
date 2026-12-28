@@ -475,7 +475,7 @@ Result<pugi::xml_document> createImportSpec(VimSession& session, const ImportVmS
         pugi::xml_node cisp = op.append_child("cisp");
         cisp.append_child("locale").text() = "US";
         cisp.append_child("deploymentOption");
-        cisp.append_child("entityName").text() = spec.vmName.c_str();
+        cisp.append_child("entityName").text() = encodeEntityName(spec.vmName).c_str();
         // Element order below is significant: vim25's OvfCreateImportSpecParams is an xsd:sequence
         // (entityName, hostSystem, networkMapping, ipAllocationPolicy, ipProtocol, propertyMapping,
         // resourceMapping, diskProvisioning, ...), and vCenter rejects the whole call with

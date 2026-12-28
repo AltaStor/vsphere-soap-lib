@@ -72,6 +72,10 @@ Result<TaskState> readTask(VimSession& session, const MoRef& task, SoapFaultInfo
             out.operation = val.text().as_string();
         }
     }
+    // Every task has a state. Without one nothing is known about it, which must not pass for a task that runs.
+    if (out.state.empty()) {
+        return Error(ErrorCode::IoError, "the server gives no state of the task");
+    }
     return out;
 }
 
