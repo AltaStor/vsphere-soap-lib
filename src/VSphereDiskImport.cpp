@@ -161,13 +161,34 @@ Result<bool> Detail::datastoreDiskExists(Detail::ClientConnection& connection, c
     return false;
 }
 
-Result<std::vector<VSphereDatastoreSpace>> Detail::listDatastoreSpace(Detail::ClientConnection& connection)
+Result<std::vector<VSphereDatastoreSpace>> Detail::listDatastoreSpace(Detail::ClientConnection& connection,
+                                                                      const std::vector<std::string>& refresh)
 {
     auto open = connection.get();
     if (!open) {
         return std::move(open).error();
     }
-    Vim::VimInventory inventory(*open.value()->session);
+    Vim::VimSession& session = *open.value()->session;
+    Vim::VimInventory inventory(session);
+    if (!refresh.empty()) {
+        auto named = inventory.listObjects("Datastore", {"name"});
+        if (!named) {
+            return std::move(named).error();
+        }
+        for (const Vim::VimObjectProperties& ds : named.value()) {
+            if (std::find(refresh.begin(), refresh.end(), ds.get("name")) == refresh.end()) {
+                continue;
+            }
+            pugi::xml_document request = Vim::makeVimRequest("RefreshDatastore", ds.moref);
+            if (auto refreshed = session.call(request.document_element()); !refreshed) {
+                if (refreshed.error().code() == ErrorCode::Cancelled) {
+                    return std::move(refreshed).error();
+                }
+                logger()->warn("measuring the free space of datastore '{}' again failed, so it may be out of date: {}",
+                               ds.get("name"), refreshed.error().toString());
+            }
+        }
+    }
     auto datastores = inventory.listObjects("Datastore", {"name", "summary.capacity", "summary.freeSpace"});
     if (!datastores) {
         return std::move(datastores).error();
@@ -287,10 +308,11 @@ Result<bool> datastoreDiskExists(const ConnectParams& params, const std::string&
     return Detail::datastoreDiskExists(connection, datastorePath);
 }
 
-Result<std::vector<VSphereDatastoreSpace>> listDatastoreSpace(const ConnectParams& params)
+Result<std::vector<VSphereDatastoreSpace>> listDatastoreSpace(const ConnectParams& params,
+                                                              const std::vector<std::string>& refresh)
 {
     Detail::ClientConnection connection(params);
-    return Detail::listDatastoreSpace(connection);
+    return Detail::listDatastoreSpace(connection, refresh);
 }
 
 Error checkAttachPoint(const ConnectParams& params, const VmLocator& targetVm,

@@ -115,8 +115,13 @@ struct VSphereDatastoreSpace {
 /// The size and free space of every datastore in the inventory. A warm migration polls this while a snapshot
 /// of its own grows on the source's datastores.
 ///
+/// vSphere reports the free space it noted last, which can be minutes old and miss everything written since. The
+/// datastores named in `refresh` are measured again first (RefreshDatastore); one that can't be is logged and
+/// reported as vSphere has it.
+///
 /// One login per call; see VSphereClient (VSphereClient.hpp) to run several calls on one login.
-VSphereSoap::Result<std::vector<VSphereDatastoreSpace>> listDatastoreSpace(const ConnectParams& params);
+VSphereSoap::Result<std::vector<VSphereDatastoreSpace>> listDatastoreSpace(
+    const ConnectParams& params, const std::vector<std::string>& refresh = {});
 
 /// Checks, without changing anything, that a disk can be attached to `targetVm` as `controller` asks: the
 /// controller type is known, the VM has a matching controller (or `createIfMissing` is set), and that

@@ -23,7 +23,7 @@ The behaviour behind each path, including what live testing against real vCenter
 | Placement by name | `resolvePlacement` | `vsphere-soap/VSpherePlacement.hpp` | Datastore, cluster or host, resource pool and VM folder names to the ids an import takes. |
 | VM queries and actions | `listVmDisks`, `listVmNetworkAdapters`, `getVmNotes`, `getVmPowerState`, `powerOnVm`, `powerOffVm`, `destroyVm`, `checkDatastoreWriteAccess` | `vsphere-soap/VSphereVmNetworkInfo.hpp` | One-shot calls, each on its own session. |
 | Written disks | `VSphereClient::describeDiskFiles` | `vsphere-soap/VSphereClient.hpp` | The files behind a VM's disks and when they last changed: two looks tell whether a powered-off VM was started and wrote to a disk that was being read. |
-| Datastore space | `listDatastoreSpace` | `vsphere-soap/VSphereDiskImport.hpp` | Every datastore's `summary.capacity` and `summary.freeSpace`; a warm migration polls it while its snapshot grows. |
+| Datastore space | `listDatastoreSpace` | `vsphere-soap/VSphereDiskImport.hpp` | Every datastore's `summary.capacity` and `summary.freeSpace`; a warm migration polls it while its snapshot grows. Datastores named in `refresh` are measured again first, as vSphere's own figure can be minutes old. |
 | Raw vSphere calls | `SoapClient`, `VimSession`, `VimInventory`, `HttpsRestClient` | `vsphere-soap/vim/*.hpp` | The SOAP layer the rest is built on, for calls the high-level API doesn't cover. Namespace `VSphereSoap::Vim`; exposes pugixml types. |
 
 Every fallible call returns `VSphereSoap::Result<T>`, or a bare `VSphereSoap::Error` when there is no value;
