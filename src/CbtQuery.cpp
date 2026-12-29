@@ -6,6 +6,7 @@
 #include "vsphere-soap/vim/CbtQuery.hpp"
 
 #include <algorithm>
+#include <string_view>
 
 #include "vsphere-soap/Error.hpp"
 
@@ -13,6 +14,31 @@ namespace VSphereSoap::Vim {
 
 using VSphereSoap::Error;
 using VSphereSoap::ErrorCode;
+
+namespace {
+
+// How a server words that it cannot compute the changes since a change id, with the reason in the text.
+// The fault itself is a plain FileFault, as for a file that is locked. Other messages about change tracking, such
+// as "vim.hostd.vmsvc.cbt.notOpen" for a running VM without a snapshot, say nothing about the id.
+constexpr std::string_view kCannotGetChanges = "vim.hostd.vmsvc.cbt.cannotGetChanges";
+
+// Whether `fault` refuses the change id itself. `reason` is the server's explanation then.
+bool refusesChangeId(const SoapFaultInfo& fault, std::string& reason)
+{
+    for (const auto& message : fault.messages) {
+        if (message.key == kCannotGetChanges) {
+            reason = message.text.empty() ? fault.faultString : message.text;
+            return true;
+        }
+    }
+    if (fault.typeName == "InvalidArgument" && fault.invalidProperty == "changeId") {
+        reason = fault.faultString;
+        return true;
+    }
+    return false;
+}
+
+} // namespace
 
 std::vector<Extent> mergeExtents(std::vector<Extent> extents)
 {
@@ -71,18 +97,26 @@ Result<std::vector<Extent>> CbtQuery::queryAllocatedExtents(const MoRef& vm, con
                                                                 const std::string& deviceKey,
                                                                 std::uint64_t diskCapacityBytes)
 {
-    return queryLoop(vm, snapshot, deviceKey, "*", diskCapacityBytes);
+    SoapFaultInfo fault;
+    return queryLoop(vm, snapshot, deviceKey, "*", diskCapacityBytes, fault);
 }
 
 Result<std::vector<Extent>> CbtQuery::queryChangedExtents(const MoRef& vm, const MoRef& snapshot,
                                                               const std::string& deviceKey, const std::string& changeId,
                                                               std::uint64_t diskCapacityBytes)
 {
-    return queryLoop(vm, snapshot, deviceKey, changeId, diskCapacityBytes);
+    SoapFaultInfo fault;
+    auto changed = queryLoop(vm, snapshot, deviceKey, changeId, diskCapacityBytes, fault);
+    std::string reason;
+    if (!changed && refusesChangeId(fault, reason)) {
+        return Error(ErrorCode::ChangeIdRefused, "vSphere refused change id '" + changeId + "': " + reason);
+    }
+    return changed;
 }
 
 Result<std::vector<Extent>> CbtQuery::queryLoop(const MoRef& vm, const MoRef& snapshot, const std::string& deviceKey,
-                                                   const std::string& changeId, std::uint64_t diskCapacityBytes)
+                                                   const std::string& changeId, std::uint64_t diskCapacityBytes,
+                                                   SoapFaultInfo& fault)
 {
     std::vector<Extent> extents;
     std::uint64_t offset = 0;
@@ -100,7 +134,7 @@ Result<std::vector<Extent>> CbtQuery::queryLoop(const MoRef& vm, const MoRef& sn
         op.append_child("startOffset").text() = std::to_string(offset).c_str();
         op.append_child("changeId").text() = changeId.c_str();
 
-        auto callResult = m_session.call(op);
+        auto callResult = m_session.call(op, &fault);
         if (!callResult) {
             return std::move(callResult).error();
         }

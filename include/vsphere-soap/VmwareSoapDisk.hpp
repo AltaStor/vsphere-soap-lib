@@ -63,7 +63,8 @@ struct ConnectParams {
 
     /// A CBT change id from an earlier read, for an incremental read: `dataExtents()` then lists only what
     /// changed since that id.
-    /// `open()` fails when CBT is not available, rather than falling back to the whole disk.
+    /// `open()` fails when CBT is not available, rather than falling back to the whole disk, and with
+    /// `ErrorCode::ChangeIdRefused` when vSphere cannot tell what changed since the id.
     /// Empty reads the allocated blocks.
     ///
     std::string cbtChangeId;
@@ -159,12 +160,14 @@ public:
     ///
     /// The snapshot it needs, for CBT or for an export, is taken under `cbtSnapshotName` and removed when the
     /// object is destroyed; none is taken with `snapshotMoref`.
-    /// CBT, when `useCbt` and the disk is eligible, gives `isZero()` and `dataExtents()` the allocated map, or the
-    /// changes since `cbtChangeId`.
+    /// CBT, when `useCbt` and the disk is eligible, gives `isZero()` and `dataExtents()` the allocated map, or
+    /// `dataExtents()` the changes since `cbtChangeId`. The allocated map is not asked for with `cbtChangeId` when
+    /// the disk is exported, which streams it whole anyway, so `isZero()` reports its ranges as not zero then.
     ///
     /// Fails with `ErrorCode::InvalidArgument` if the VM is suspended, the selector matches nothing, or the disk
     /// has no datastore file (e.g. an RDM); `ErrorCode::NotImplemented` if `cbtChangeId` is set but CBT is not
-    /// available; `ErrorCode::IoError` on connection, auth, lease or transport failure.
+    /// available; `ErrorCode::ChangeIdRefused` if vSphere does not accept it; `ErrorCode::IoError` on connection,
+    /// auth, lease or transport failure.
     /// Cleans up any session, snapshot or lease it already acquired before returning an error.
     ///
     static VSphereSoap::Result<std::unique_ptr<VmwareSoapDisk>>

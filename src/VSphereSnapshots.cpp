@@ -391,7 +391,8 @@ Result<std::vector<DiskExtent>> queryChangedDiskAreas(ClientConnection& connecti
     if (!areas) {
         // SoapClient reports a fault as IoError with this prefix; the caller must tell "vSphere refused
         // this change id" (reseed) from "could not ask" (retry), so the fault gets its own code.
-        if (areas.error().message().rfind("vSphere SOAP fault", 0) == 0) {
+        if (areas.error().code() == ErrorCode::ChangeIdRefused ||
+            areas.error().message().rfind("vSphere SOAP fault", 0) == 0) {
             return Error(ErrorCode::InvalidArgument, "QueryChangedDiskAreas refused: " + areas.error().message());
         }
         return std::move(areas).error();

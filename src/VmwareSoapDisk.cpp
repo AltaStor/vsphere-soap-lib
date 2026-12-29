@@ -267,7 +267,8 @@ public:
     std::string m_getPath;
     std::string m_getQuery;
     std::uint64_t m_virtualSizeBytes = 0;
-    std::vector<Vim::Extent> m_allocatedExtents; // sorted by start; only meaningful when cbtActive_
+    std::vector<Vim::Extent> m_allocatedExtents; // sorted by start; only meaningful with m_allocationKnown
+    bool m_allocationKnown = false;
     std::vector<DiskExtent> m_dataExtents;
     std::string m_changeId;
     bool m_cbtActive = false;
@@ -326,7 +327,7 @@ public:
     /// True when CBT shows nothing allocated in `[offset, offset + length)`.
     bool unallocated(std::uint64_t offset, std::uint64_t length) const
     {
-        if (!m_cbtActive) {
+        if (!m_allocationKnown) {
             return false;
         }
         if (length == 0) {
@@ -575,6 +576,10 @@ Result<std::unique_ptr<VmwareSoapDisk>> VmwareSoapDisk::open(const ConnectParams
         if (impl->m_cbtUnavailableReason.empty() && params.useCbt) {
             impl->m_cbtUnavailableReason = eligible.message();
         }
+    } else if (!snapshot.empty() && !params.cbtChangeId.empty() && exported) {
+        // The changes are asked for below. The allocated blocks would be a second query of the same size, and only
+        // direct reads have a use for them.
+        impl->m_cbtActive = true;
     } else if (!snapshot.empty()) {
         auto allocated = cbt.queryAllocatedExtents(impl->m_vm, snapshot, impl->m_disk.key, impl->m_virtualSizeBytes);
         if (!allocated) {
@@ -585,6 +590,7 @@ Result<std::unique_ptr<VmwareSoapDisk>> VmwareSoapDisk::open(const ConnectParams
             impl->m_cbtUnavailableReason = "failed to query allocated extents: " + allocated.error().message();
         } else {
             impl->m_allocatedExtents = Vim::mergeExtents(std::move(allocated).value());
+            impl->m_allocationKnown = true;
             impl->m_cbtActive = true;
         }
     }
@@ -593,6 +599,9 @@ Result<std::unique_ptr<VmwareSoapDisk>> VmwareSoapDisk::open(const ConnectParams
         auto changed = cbt.queryChangedExtents(impl->m_vm, snapshot, impl->m_disk.key, params.cbtChangeId,
                                                impl->m_virtualSizeBytes);
         if (!changed) {
+            if (changed.error().code() == ErrorCode::ChangeIdRefused) {
+                return std::move(changed).error(); // names the id already
+            }
             return Error(changed.error().code(), "failed to query the changes since " + params.cbtChangeId + ": " +
                                                      changed.error().message());
         }

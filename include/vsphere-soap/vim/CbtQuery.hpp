@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 
+#include "vsphere-soap/vim/SoapClient.hpp"
 #include "vsphere-soap/vim/VimInventory.hpp"
 #include "vsphere-soap/vim/VimSession.hpp"
 #include "vsphere-soap/vim/VimTypes.hpp"
@@ -59,6 +60,11 @@ public:
 
     /// A real `changeId`: the disk's changed-block map relative to that baseline.
     /// `snapshot` as for `queryAllocatedExtents`.
+    ///
+    /// Fails with `ErrorCode::ChangeIdRefused` when vSphere cannot tell what changed since `changeId`:
+    /// the disk's tracking was reset since, or the id is newer than the snapshot, another disk's or malformed.
+    /// Any other fault, a running VM asked about without a snapshot included, keeps `ErrorCode::IoError`.
+    ///
     Result<std::vector<Extent>> queryChangedExtents(const MoRef& vm, const MoRef& snapshot,
                                                                       const std::string& deviceKey,
                                                                       const std::string& changeId,
@@ -69,11 +75,11 @@ private:
     /// `[response.startOffset, response.startOffset + response.length)`; this loops, resuming from where
     /// the previous response left off, until that covered range reaches `diskCapacityBytes`.
     /// Fails with `ErrorCode::InvalidFormat` if a response doesn't advance past the offset it was asked
-    /// for (would otherwise loop forever).
+    /// for (would otherwise loop forever). A fault is described in `fault`.
     ///
     Result<std::vector<Extent>> queryLoop(const MoRef& vm, const MoRef& snapshot,
                                                             const std::string& deviceKey, const std::string& changeId,
-                                                            std::uint64_t diskCapacityBytes);
+                                                            std::uint64_t diskCapacityBytes, SoapFaultInfo& fault);
 
     VimSession& m_session;
 };

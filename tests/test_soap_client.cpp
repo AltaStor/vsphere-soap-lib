@@ -126,6 +126,41 @@ TEST(SoapClientTest, TakesTheFaultTypeFromXsiType)
     }
 }
 
+// A FileFault says which file; what went wrong with it is only in its messages.
+TEST(SoapClientTest, ReadsTheMessagesAndTheArgumentOfAFault)
+{
+    const auto faultOf = [](const std::string& detail) {
+        FakeHttpTransport transport;
+        transport.queueForOperation("Foo", faultWithDetail(detail));
+        SoapClient client(transport, "vcenter.example.com");
+        pugi::xml_document request;
+        request.append_child("Foo").append_attribute("xmlns") = "urn:vim25";
+        SoapFaultInfo faultInfo;
+        EXPECT_FALSE(client.call(request.document_element(), &faultInfo).hasValue());
+        return faultInfo;
+    };
+
+    // Each argument of a message has a <key> of its own, which is not the message's
+    const SoapFaultInfo file = faultOf(
+        "<FileFaultFault xmlns=\"urn:vim25\" xsi:type=\"FileFault\">"
+        "<faultMessage><key>vim.hostd.vmsvc.cbt.cannotGetChanges</key>"
+        "<arg><key>path</key><value xsi:type=\"xsd:string\">/vmfs/volumes/ds/vm/vm.vmdk</value></arg>"
+        "<message>Cannot compute changes</message></faultMessage>"
+        "<faultMessage><arg><key>path</key></arg></faultMessage>"
+        "<file>/vmfs/volumes/ds/vm/vm.vmdk</file></FileFaultFault>");
+    ASSERT_EQ(file.messages.size(), 2u);
+    EXPECT_EQ(file.messages[0].key, "vim.hostd.vmsvc.cbt.cannotGetChanges");
+    EXPECT_EQ(file.messages[0].text, "Cannot compute changes");
+    EXPECT_EQ(file.messages[1].key, "");
+    EXPECT_EQ(file.invalidProperty, "");
+
+    const SoapFaultInfo argument = faultOf(
+        "<vim25:InvalidArgumentFault xmlns:vim25=\"urn:vim25\" xsi:type=\"vim25:InvalidArgument\">"
+        "<vim25:invalidProperty>changeId</vim25:invalidProperty></vim25:InvalidArgumentFault>");
+    EXPECT_TRUE(argument.messages.empty());
+    EXPECT_EQ(argument.invalidProperty, "changeId");
+}
+
 TEST(SoapClientTest, CarriesSessionCookieOnSubsequentCallsOnly)
 {
     FakeHttpTransport transport;

@@ -62,6 +62,7 @@ Nothing throws across the API. `ErrorCode` stays coarse, for callers to branch o
 | `InvalidArgument` | A VM, disk, datastore or controller that matches nothing (or too much), a powered-on VM where a powered-off one is required |
 | `NotImplemented` | Reading from an upload backend or writing to the export disk; CBT that is not eligible |
 | `Cancelled` | An upload backend destroyed before a successful `flush()` |
+| `ChangeIdRefused` | A CBT change id that vSphere cannot tell the changes since, e.g. after a tracking reset; only a full read helps |
 
 `Result` and `Error` are the library's own vocabulary types and stay inside it: a tool with an error type of its
 own converts at its adapter, where a default `Error` (code `NoError`) means success.

@@ -37,6 +37,8 @@ enum class ErrorCode {
     NotImplemented,  ///< Feature is intentionally unimplemented in this build (e.g. payload
                      /// < read/write for formats that only have header parsing so far).
     Cancelled,       ///< Operation observed a stop request via std::stop_token and gave up.
+    ChangeIdRefused, ///< vSphere cannot tell what changed since the CBT change id it was given; only a new full
+                     /// < read helps, and asking again does not.
 };
 
 /// Carries enough context to explain a failure without throwing.

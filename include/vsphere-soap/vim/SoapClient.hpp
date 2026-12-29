@@ -15,6 +15,7 @@
 #include <stop_token>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <pugixml.hpp>
 
@@ -34,9 +35,20 @@ using VSphereSoap::Result;
 /// a session-expiry fault worth retrying, since `Result<T>`'s `ErrorCode` is too coarse-grained to carry
 /// it.
 ///
+/// `messages` are the fault's `faultMessage` entries, which say more than a general type such as "FileFault":
+/// `key` names the message whatever the server's language is, e.g. "vim.hostd.vmsvc.cbt.cannotGetChanges", and
+/// `text` is the message itself. `invalidProperty` is the argument an "InvalidArgument" fault is about.
+///
 struct SoapFaultInfo {
+    struct Message {
+        std::string key;
+        std::string text;
+    };
+
     std::string typeName;
     std::string faultString;
+    std::vector<Message> messages;
+    std::string invalidProperty;
 };
 
 class SoapClient {

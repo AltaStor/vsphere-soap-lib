@@ -58,6 +58,29 @@ std::string faultType(const pugi::xml_node& detail)
     return std::string(localName(type.empty() ? std::string_view(fault.name()) : type));
 }
 
+// The first child of `node` with this name, whatever its namespace prefix is.
+pugi::xml_node childNamed(const pugi::xml_node& node, std::string_view name)
+{
+    return node.find_child([name](const pugi::xml_node& child) { return localName(child.name()) == name; });
+}
+
+// Everything a caller may want to know about the fault in `body`.
+SoapFaultInfo readFault(const pugi::xml_node& body)
+{
+    SoapFaultInfo info;
+    info.typeName = faultType(body.child("detail"));
+    info.faultString = body.child("faultstring").text().as_string();
+    const pugi::xml_node fault = body.child("detail").first_child();
+    for (const pugi::xml_node& child : fault.children()) {
+        if (localName(child.name()) == "faultMessage") {
+            info.messages.push_back({childNamed(child, "key").text().as_string(),
+                                     childNamed(child, "message").text().as_string()});
+        }
+    }
+    info.invalidProperty = childNamed(fault, "invalidProperty").text().as_string();
+    return info;
+}
+
 } // namespace
 
 pugi::xml_node soapBodyContent(const pugi::xml_document& doc)
@@ -136,11 +159,11 @@ Result<pugi::xml_document> SoapClient::call(const pugi::xml_node& requestNode, S
     }
 
     if (localName(bodyContent.name()) == "Fault") {
-        const std::string faultString = bodyContent.child("faultstring").text().as_string();
-        const std::string typeName = faultType(bodyContent.child("detail"));
+        SoapFaultInfo fault = readFault(bodyContent);
+        const std::string typeName = fault.typeName;
+        const std::string faultString = fault.faultString;
         if (faultInfo != nullptr) {
-            faultInfo->typeName = typeName;
-            faultInfo->faultString = faultString;
+            *faultInfo = std::move(fault);
         }
         logger()->warn("{} {} returned a SOAP fault{}: {}", m_host, operation,
                         typeName.empty() ? "" : " (" + typeName + ")", faultString);

@@ -247,6 +247,72 @@ TEST(CbtQueryLoopTest, FailsRatherThanLoopingForeverOnNoProgress)
     EXPECT_EQ(result.error().code(), VSphereSoap::ErrorCode::InvalidFormat);
 }
 
+// A fault as vCenter 8 answers QueryChangedDiskAreas with.
+HttpResponse queryFault(const std::string& text, const std::string& detail)
+{
+    HttpResponse response = xmlResponse(
+        "<soapenv:Envelope xmlns:soapenv=\"http://schemas.xmlsoap.org/soap/envelope/\" "
+        "xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">"
+        "<soapenv:Body><soapenv:Fault><faultcode>ServerFaultCode</faultcode><faultstring>" + text +
+        "</faultstring><detail>" + detail + "</detail></soapenv:Fault></soapenv:Body></soapenv:Envelope>");
+    response.status = 500;
+    return response;
+}
+
+HttpResponse fileFault(const std::string& key, const std::string& reason, const std::string& message)
+{
+    const std::string file = "/vmfs/volumes/ds/vm/vm-000001.vmdk";
+    return queryFault("Error caused by file " + file,
+                      "<FileFaultFault xmlns=\"urn:vim25\" xsi:type=\"FileFault\"><faultMessage><key>" + key + "</key>"
+                      "<arg><key>path</key><value xsi:type=\"xsd:string\">" + file + "</value></arg>"
+                      "<arg><key>reason</key><value xsi:type=\"xsd:string\">" + reason + "</value></arg>"
+                      "<message>" + message + "</message></faultMessage><file>" + file + "</file></FileFaultFault>");
+}
+
+HttpResponse invalidArgument(const std::string& property)
+{
+    return queryFault("A specified parameter was not correct: " + property,
+                      "<InvalidArgumentFault xmlns=\"urn:vim25\" xsi:type=\"InvalidArgument\"><invalidProperty>" +
+                          property + "</invalidProperty></InvalidArgumentFault>");
+}
+
+VSphereSoap::Error errorOfQuery(HttpResponse response, const std::string& changeId)
+{
+    SoapFixture fixture;
+    scriptSessionBootstrap(fixture.transport);
+    fixture.transport.queueForOperation("QueryChangedDiskAreas", std::move(response));
+    auto session = VimSession::open(fixture.soap, "user", "pass");
+    CbtQuery cbt(*session.value());
+    const MoRef vm{"VirtualMachine", "vm-1"};
+    const MoRef snapshot{"VirtualMachineSnapshot", "snapshot-1"};
+    auto result = changeId == "*" ? cbt.queryAllocatedExtents(vm, snapshot, "2000", 10'000'000)
+                                  : cbt.queryChangedExtents(vm, snapshot, "2000", changeId, 10'000'000);
+    return result ? VSphereSoap::Error() : std::move(result).error();
+}
+
+TEST(CbtQueryRefusalTest, TellsARefusedChangeIdFromOtherFaults)
+{
+    const std::string cannot = "vim.hostd.vmsvc.cbt.cannotGetChanges";
+    const auto refused = errorOfQuery(fileFault(cannot, "Nonmatching change UUID",
+                                                "Cannot compute changes for disk vm.vmdk: Nonmatching change UUID."),
+                                      "52 aa/7");
+    EXPECT_EQ(refused.code(), VSphereSoap::ErrorCode::ChangeIdRefused);
+    EXPECT_EQ(refused.message(),
+              "vSphere refused change id '52 aa/7': Cannot compute changes for disk vm.vmdk: Nonmatching change UUID.");
+    EXPECT_EQ(errorOfQuery(invalidArgument("changeId"), "abc").code(), VSphereSoap::ErrorCode::ChangeIdRefused);
+
+    // A running VM asked about without a snapshot, a locked file and other wrong arguments are no fault of the id.
+    EXPECT_EQ(errorOfQuery(fileFault("vim.hostd.vmsvc.cbt.notOpen", "", "Tracking is not open"), "52 aa/7").code(),
+              VSphereSoap::ErrorCode::IoError);
+    EXPECT_EQ(errorOfQuery(fileFault("msg.fileio.lock", "", "Failed to lock the file"), "52 aa/7").code(),
+              VSphereSoap::ErrorCode::IoError);
+    EXPECT_EQ(errorOfQuery(invalidArgument("deviceKey"), "52 aa/7").code(), VSphereSoap::ErrorCode::IoError);
+
+    // The allocated blocks are asked for with no id of the caller's.
+    EXPECT_EQ(errorOfQuery(fileFault(cannot, "", "Cannot compute changes"), "*").code(),
+              VSphereSoap::ErrorCode::IoError);
+}
+
 TEST(MergeExtentsTest, SortsAndJoinsOverlappingAndTouchingExtents)
 {
     const auto merged = mergeExtents({{100, 50}, {0, 10}, {10, 20}, {140, 30}, {300, 0}, {200, 10}});

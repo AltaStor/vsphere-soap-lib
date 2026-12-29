@@ -475,6 +475,18 @@ TEST_F(VSphereClientTest, ARefusedChangedAreaQueryIsInvalidArgumentAndATransport
     EXPECT_EQ(refused.error().code(), ErrorCode::InvalidArgument) << refused.error().toString();
     EXPECT_NE(refused.error().message().find("FileFault"), std::string::npos) << refused.error().toString();
 
+    // One refused for its change id has a code of its own in CbtQuery, and is the same to a caller here.
+    m_fake.forgetOperation("QueryChangedDiskAreas");
+    m_fake.queueForOperation("QueryChangedDiskAreas",
+                             soapResponse("<soapenv:Fault><faultstring>not correct: changeId</faultstring><detail>"
+                                          "<InvalidArgumentFault xmlns=\"urn:vim25\" xsi:type=\"InvalidArgument\">"
+                                          "<invalidProperty>changeId</invalidProperty></InvalidArgumentFault>"
+                                          "</detail></soapenv:Fault>"));
+    auto malformed = client.value()->queryChangedDiskAreas(m_vm, "snapshot-9", "2000", "abc", 8u << 20);
+    ASSERT_FALSE(malformed);
+    EXPECT_EQ(malformed.error().code(), ErrorCode::InvalidArgument) << malformed.error().toString();
+    EXPECT_NE(malformed.error().message().find("refused change id 'abc'"), std::string::npos);
+
     m_fake.forgetOperation("QueryChangedDiskAreas"); // now nothing answers: a transport failure
     auto unreachable = client.value()->queryChangedDiskAreas(m_vm, "snapshot-9", "2000", "52 aa/7", 8u << 20);
     ASSERT_FALSE(unreachable);
