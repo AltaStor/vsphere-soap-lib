@@ -29,6 +29,8 @@ struct TaskWaitLimits {
     std::chrono::milliseconds withoutProgressOnceStopped{std::chrono::minutes(5)};
     /// How long the server may be out of reach. The task goes on meanwhile.
     std::chrono::milliseconds withoutAnswer{std::chrono::minutes(2)};
+    /// The same after a stop, counted from the stop at the earliest. A request that waits for its answer ends with it.
+    std::chrono::milliseconds withoutAnswerOnceStopped{std::chrono::seconds(5)};
 
     /// For a task whose work grows with a disk: zeroing it, moving it, merging a snapshot into it. One percent of a
     /// large disk on slow storage takes many minutes, and some of these tasks report no percentage at all: vCenter
@@ -52,7 +54,8 @@ struct TaskWaitLimits {
 ///
 /// A stop on `session.stopToken()` cancels the task when it can be cancelled. Its end is waited for either way, so
 /// that whoever cleans up next finds nothing still at work: `ErrorCode::Cancelled` when the task then failed, its
-/// result when it had finished after all.
+/// result when it had finished after all. Only a server that does not answer is not waited for: that is
+/// `ErrorCode::Cancelled` too, and the task may still finish.
 ///
 Result<MoRef> waitForVimTask(VimSession& session, const MoRef& task, const TaskWaitLimits& limits = {});
 

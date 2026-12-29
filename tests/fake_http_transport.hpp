@@ -13,8 +13,10 @@
 // returning page 2" without needing an exact call count.
 
 #include <chrono>
+#include <condition_variable>
 #include <deque>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <stop_token>
 #include <string>
@@ -63,6 +65,7 @@ public:
         std::string body;
     };
     std::vector<RecordedRequest> m_requests;
+    bool m_silent = false; ///< a call that only reads gets no answer until its stop
 
     VSphereSoap::Result<Vim::HttpResponse> request(Vim::HttpMethod method,
                                                                           const std::string& target,
@@ -88,6 +91,12 @@ public:
                                                            const std::vector<Vim::HttpHeader>& headers,
                                                            std::string body, const std::stop_token& stop) override
     {
+        if (m_silent) { // takes the request and never answers
+            std::mutex mutex;
+            std::condition_variable_any never;
+            std::unique_lock lock(mutex);
+            never.wait(lock, stop, [] { return false; });
+        }
         if (stop.stop_requested()) {
             return VSphereSoap::Error(VSphereSoap::ErrorCode::Cancelled, "stopped");
         }

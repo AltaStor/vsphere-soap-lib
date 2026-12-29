@@ -7,8 +7,12 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <optional>
+#include <stop_token>
 #include <string>
+#include <thread>
 
 #include "SoapLog.hpp"
 #include "StopWait.hpp"
@@ -84,6 +88,50 @@ std::string minutesText(std::chrono::milliseconds time)
     return std::to_string(std::chrono::duration_cast<std::chrono::minutes>(time).count()) + " min";
 }
 
+/// What a stop leaves of a wait: the session goes on without it, until the server has not answered for `patience`.
+/// Then a stop of its own ends the request that is waiting, and every later one.
+class AfterStop {
+public:
+    AfterStop(VimSession& session, std::chrono::milliseconds patience)
+        : m_ignored(session), m_patience(patience), m_deadline(Clock::now() + patience)
+    {
+        session.setStopToken(m_giveUp.get_token());
+        m_watch = std::jthread([this](const std::stop_token& over) { watch(over); });
+    }
+
+    void answered()
+    {
+        const std::lock_guard lock(m_mutex);
+        m_deadline = Clock::now() + m_patience;
+    }
+    bool gaveUp() const { return m_giveUp.stop_requested(); }
+
+private:
+    using Clock = std::chrono::steady_clock;
+
+    void watch(const std::stop_token& over)
+    {
+        std::unique_lock lock(m_mutex);
+        while (!over.stop_requested()) {
+            const Clock::time_point deadline = m_deadline;
+            if (Clock::now() >= deadline) {
+                lock.unlock();
+                m_giveUp.request_stop();
+                return;
+            }
+            m_over.wait_until(lock, over, deadline, [] { return false; });
+        }
+    }
+
+    VimSession::IgnoreStop m_ignored; // puts the session's own token back
+    std::chrono::milliseconds m_patience;
+    std::stop_source m_giveUp;
+    std::mutex m_mutex;
+    std::condition_variable_any m_over;
+    Clock::time_point m_deadline;
+    std::jthread m_watch; // last: it ends before what it uses
+};
+
 } // namespace
 
 Result<MoRef> waitForVimTask(VimSession& session, const MoRef& task, const TaskWaitLimits& limits)
@@ -95,12 +143,12 @@ Result<MoRef> waitForVimTask(VimSession& session, const MoRef& task, const TaskW
     auto lastAnswer = Clock::now();
     auto lastProgress = lastAnswer;
     std::optional<int> percent;
-    std::optional<VimSession::IgnoreStop> stopping; // set once the stop has been acted on
+    std::optional<AfterStop> stopping; // set once the stop has been acted on
     bool cancelAsked = false;
 
     for (;;) {
         if (!stopping && session.stopToken().stop_requested()) {
-            stopping.emplace(session);
+            stopping.emplace(session, limits.withoutAnswerOnceStopped);
             lastProgress = Clock::now();
             backoff = kFirstBackoff;
         }
@@ -109,6 +157,10 @@ Result<MoRef> waitForVimTask(VimSession& session, const MoRef& task, const TaskW
         auto read = readTask(session, task, fault);
         const auto now = Clock::now();
         if (!read) {
+            if (stopping && stopping->gaveUp()) {
+                return Error(ErrorCode::Cancelled, "stopped while the server did not answer about vSphere task " +
+                                                       task.value + ", which may still be running");
+            }
             if (read.error().code() == ErrorCode::Cancelled) {
                 continue; // by the stop, which the next round acts on
             }
@@ -120,6 +172,9 @@ Result<MoRef> waitForVimTask(VimSession& session, const MoRef& task, const TaskW
                            read.error().toString());
         } else {
             lastAnswer = now;
+            if (stopping) {
+                stopping->answered();
+            }
             const TaskState& info = read.value();
             const std::string what =
                 "vSphere task " + task.value + (info.operation.empty() ? "" : " (" + info.operation + ")");

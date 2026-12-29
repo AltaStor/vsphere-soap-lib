@@ -11,6 +11,7 @@
 #include <memory>
 #include <stop_token>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -166,6 +167,29 @@ TEST_F(TaskWaitTest, AStopWaitsForATaskThatCannotBeCancelled)
     auto done = Detail::waitForVimTask(*m_session, m_task);
     EXPECT_TRUE(done) << done.error().toString();
     EXPECT_EQ(count("CancelTask"), 0);
+}
+
+TEST_F(TaskWaitTest, AStopDoesNotWaitForAServerThatDoesNotAnswer)
+{
+    std::stop_source stop;
+    m_session->setStopToken(stop.get_token());
+    TaskWaitLimits limits;
+    limits.withoutAnswerOnceStopped = 600ms;
+    for (const bool silent : {true, false}) { // the request is never answered, or fails each time
+        m_fake.m_silent = silent;
+        std::jthread later([&stop] {
+            std::this_thread::sleep_for(300ms);
+            stop.request_stop();
+        });
+        const auto started = Clock::now();
+        auto ended = Detail::waitForVimTask(*m_session, m_task, limits);
+        ASSERT_FALSE(ended);
+        EXPECT_EQ(ended.error().code(), ErrorCode::Cancelled) << ended.error().toString();
+        EXPECT_NE(ended.error().message().find("may still be running"), std::string::npos) << ended.error().message();
+        EXPECT_LT(Clock::now() - started, 5s);
+        EXPECT_TRUE(m_session->stopToken().stop_requested()) << "the session has its own stop token again";
+    }
+    m_fake.m_silent = false;
 }
 
 TEST_F(TaskWaitTest, ATaskWhoseStateIsNotGivenIsNotWaitedForAsIfItRan)
