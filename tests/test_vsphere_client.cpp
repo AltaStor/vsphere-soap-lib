@@ -303,6 +303,31 @@ TEST_F(DiskFilesTest, AVmThatRanBeforeOrAfterTheSearchIsNotOff)
     }
 }
 
+TEST_F(VSphereClientTest, FreeSpaceIsMeasuredAgainForTheNamedDatastores)
+{
+    scriptLogin();
+    m_fake.queueForOperation("CreateContainerView",
+                             soapResponse("<CreateContainerViewResponse xmlns=\"urn:vim25\"><returnval "
+                                          "type=\"ContainerView\">v</returnval></CreateContainerViewResponse>"));
+    m_fake.queueForOperation("RetrievePropertiesEx", objectResponse("Datastore", "datastore-7", prop("name", "ds one")));
+    m_fake.queueForOperation("RefreshDatastore", soapResponse("<RefreshDatastoreResponse xmlns=\"urn:vim25\"/>"));
+    m_fake.queueForOperation("RetrievePropertiesEx",
+                             objectResponse("Datastore", "datastore-7",
+                                            prop("name", "ds one") + prop("summary.capacity", "1000") +
+                                                prop("summary.freeSpace", "400")));
+    auto client = VSphereClient::open(m_params);
+    ASSERT_TRUE(client) << client.error().toString();
+    auto space = client.value()->listDatastoreSpace({"ds one", "another"});
+    ASSERT_TRUE(space) << space.error().toString();
+    ASSERT_EQ(space.value().size(), 1u);
+    EXPECT_EQ(space.value()[0].freeBytes, 400u);
+    EXPECT_EQ(count("RefreshDatastore"), 1);
+
+    // Without a name nothing is measured again.
+    ASSERT_TRUE(client.value()->listDatastoreSpace());
+    EXPECT_EQ(count("RefreshDatastore"), 1);
+}
+
 TEST_F(VSphereClientTest, FreeFunctionRejectsEmptyLocatorWithoutConnecting)
 {
     auto disks = listVmDisks(m_params, VmLocator{});

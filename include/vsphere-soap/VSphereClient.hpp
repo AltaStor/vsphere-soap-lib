@@ -134,7 +134,7 @@ public:
     /// See the free function of the same name in VSphereDiskImport.hpp.
     Result<bool> datastoreDiskExists(const std::string& datastorePath);
     /// See the free function of the same name in VSphereDiskImport.hpp.
-    Result<std::vector<VSphereDatastoreSpace>> listDatastoreSpace();
+    Result<std::vector<VSphereDatastoreSpace>> listDatastoreSpace(const std::vector<std::string>& refresh = {});
     /// See the free function of the same name in VSphereDiskImport.hpp.
     Error eagerZeroAllDisks(const VmLocator& vm);
     /// See the free function of the same name in VSphereDiskImport.hpp.
