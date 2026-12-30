@@ -22,6 +22,10 @@ using Vim::HttpMethod;
 
 namespace {
 constexpr int kMaxRangeAttempts = 8;
+// A read that the server is answering while it ends the session gets a 404. That can be before the session is seen to
+// have ended, so the range is read again even with a live session.
+constexpr int kNotFoundRepeats = 2;
+constexpr std::chrono::milliseconds kNotFoundWait{1000};
 } // namespace
 
 Result<std::uint64_t> getRange(Vim::IHttpTransport& transport, const std::string& target, Vim::VimSession& session,
@@ -37,6 +41,7 @@ Result<std::uint64_t> getRange(Vim::IHttpTransport& transport, const std::string
         return std::chrono::milliseconds(std::min(8000, 250 << std::min(attempt - 1, 5)));
     };
 
+    int notFound = 0;
     for (int attempt = 1; attempt <= kMaxRangeAttempts; ++attempt) {
         std::vector<HttpHeader> headers{range};
         if (!cookie.empty()) {
@@ -75,7 +80,7 @@ Result<std::uint64_t> getRange(Vim::IHttpTransport& transport, const std::string
             }
             continue;
         }
-        if (response.status == 401 && attempt < kMaxRangeAttempts) {
+        if ((response.status == 401 || response.status == 404) && attempt < kMaxRangeAttempts) {
             Result<std::string> renewed = session.renewCookie(cookie);
             if (!renewed) {
                 return Error(renewed.error().code(), "datastore GET " + target +
@@ -85,6 +90,14 @@ Result<std::uint64_t> getRange(Vim::IHttpTransport& transport, const std::string
             if (renewed.value() != cookie) {
                 logger()->info("the session was renewed; reading offset {} again", offset);
                 cookie = std::move(renewed).value();
+                continue;
+            }
+            if (response.status == 404 && notFound < kNotFoundRepeats) {
+                ++notFound;
+                logger()->debug("readAt offset={} len={} got HTTP 404 with a live session, reading again", offset, want);
+                if (!sleepUnlessStopped(kNotFoundWait, stop)) {
+                    return Error(ErrorCode::Cancelled, "stopped while reading " + target);
+                }
                 continue;
             }
         }

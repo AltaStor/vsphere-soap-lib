@@ -62,11 +62,19 @@ public:
         if (operation == "GET") {
             ++m_reads;
             HttpResponse response;
+            if (m_notFoundReads > 0) {
+                --m_notFoundReads;
+                response.status = 404;
+                return response;
+            }
             response.status = alive && !m_refuseReads ? 206 : 401;
             response.body = response.status == 206 ? std::string(4, 'x') : "";
             return response;
         }
         m_calls += operation == "CurrentTime" ? 1 : 0;
+        if (operation == "CurrentTime" && alive && m_endAfterNextCall.exchange(false)) {
+            m_live.clear();
+        }
         if (alive && m_refuseCalls) {
             return fault("NoPermission");
         }
@@ -99,6 +107,8 @@ public:
     std::atomic<bool> m_refuseLogin = false;
     std::atomic<bool> m_refuseReads = false;
     std::atomic<bool> m_refuseCalls = false;
+    std::atomic<bool> m_endAfterNextCall = false; // the next CurrentTime succeeds, then the session is gone
+    std::atomic<int> m_notFoundReads = 0;         // so many reads get a 404, whatever the session
 
 private:
     static HttpResponse soap(int status, const std::string& element)
@@ -314,6 +324,38 @@ TEST_F(SessionRenewalTest, ReadRefusedForAnotherReasonFailsAtOnce)
     EXPECT_NE(refused.error().message().find("HTTP 401"), std::string::npos) << refused.error().toString();
     EXPECT_EQ(m_server.m_logins, 1);
     EXPECT_EQ(m_server.m_reads, 1);
+}
+
+TEST_F(SessionRenewalTest, ReadAnsweredNotFoundAsTheSessionEndsIsMadeAgain)
+{
+    m_server.m_notFoundReads = 1;
+    m_server.endSession();
+    auto again = read();
+    ASSERT_TRUE(again.hasValue()) << again.error().toString();
+    EXPECT_EQ(again.value(), 4u);
+    EXPECT_EQ(m_server.m_logins, 2);
+    EXPECT_EQ(m_server.m_reads, 2);
+}
+
+TEST_F(SessionRenewalTest, ReadAnsweredNotFoundJustBeforeTheSessionEndsIsMadeAgain)
+{
+    m_server.m_notFoundReads = 1;
+    m_server.m_endAfterNextCall = true;
+    auto again = read();
+    ASSERT_TRUE(again.hasValue()) << again.error().toString();
+    EXPECT_EQ(m_server.m_logins, 2);
+    EXPECT_EQ(m_server.m_reads, 3); // not found, refused, read
+}
+
+TEST_F(SessionRenewalTest, MissingFileFailsWithANewSessionToo)
+{
+    m_server.m_notFoundReads = 1000;
+    m_server.endSession();
+    auto missing = read();
+    ASSERT_FALSE(missing.hasValue());
+    EXPECT_NE(missing.error().message().find("HTTP 404"), std::string::npos) << missing.error().toString();
+    EXPECT_EQ(m_server.m_logins, 2);
+    EXPECT_EQ(m_server.m_reads, 4); // the first, the one after the login, and two more
 }
 
 } // namespace
