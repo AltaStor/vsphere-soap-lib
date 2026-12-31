@@ -101,6 +101,10 @@ public:
     /// `runtime.consolidationNeeded` is set, `ConsolidateVMDisks_Task`, waited for.
     /// Only removes `snapshotMoref`: checking that it is the caller's own snapshot is the caller's job.
     Result<VSphereSnapshotRemoval> removeSnapshot(const VmLocator& vm, const std::string& snapshotMoref);
+    /// `ConsolidateVMDisks_Task`, waited for, when `runtime.consolidationNeeded` is set; true when it ran.
+    /// For a VM an earlier removeSnapshot() left on its delta disks because something had them open: the
+    /// snapshot is gone by then, so removing it again cannot finish the merge.
+    Result<bool> consolidateDisksIfNeeded(const VmLocator& vm);
 
     /// The VM's change tracking state (see VSphereChangeTracking.hpp): CBT on or off, power state, tools,
     /// consolidation, and per disk its current change id and whether CBT can cover it.

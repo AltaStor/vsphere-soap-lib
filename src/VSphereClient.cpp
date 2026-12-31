@@ -104,6 +104,11 @@ Result<VSphereSnapshotRemoval> VSphereClient::removeSnapshot(const VmLocator& vm
     return Detail::removeSnapshot(m_impl->m_connection, vm, snapshotMoref);
 }
 
+Result<bool> VSphereClient::consolidateDisksIfNeeded(const VmLocator& vm)
+{
+    return Detail::consolidateDisksIfNeeded(m_impl->m_connection, vm);
+}
+
 Result<VSphereCbtVm> VSphereClient::describeChangeTracking(const VmLocator& vm)
 {
     return Detail::describeChangeTracking(m_impl->m_connection, vm);

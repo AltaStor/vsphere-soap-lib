@@ -49,6 +49,7 @@ Result<std::string> createSnapshot(ClientConnection& connection, const PublicVmL
                                    const VSphereSnapshotSpec& spec);
 Result<VSphereSnapshotRemoval> removeSnapshot(ClientConnection& connection, const PublicVmLocator& vm,
                                               const std::string& snapshotMoref);
+Result<bool> consolidateDisksIfNeeded(ClientConnection& connection, const PublicVmLocator& vm);
 Result<std::vector<std::string>> findVmsByName(ClientConnection& connection, const std::string& name);
 Result<std::string> findVmMoref(ClientConnection& connection, const PublicVmLocator& vm);
 Result<VSphereCbtVm> describeChangeTracking(ClientConnection& connection, const PublicVmLocator& vm);

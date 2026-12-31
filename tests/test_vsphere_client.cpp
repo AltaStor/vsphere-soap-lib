@@ -542,6 +542,39 @@ TEST_F(VSphereClientTest, EnableChangeTrackingReconfiguresTheVmAndWaitsForTheTas
     EXPECT_NE(request->body.find(">vm-42<"), std::string::npos) << request->body;
 }
 
+TEST_F(VSphereClientTest, DisksAreConsolidatedOnlyWhenTheServerAsksForIt)
+{
+    scriptLogin();
+    m_fake.queueForOperation("RetrievePropertiesEx",
+                             objectResponse("VirtualMachine", "vm-42", prop("runtime.consolidationNeeded", "false")));
+    auto client = VSphereClient::open(m_params);
+    ASSERT_TRUE(client) << client.error().toString();
+    auto notNeeded = client.value()->consolidateDisksIfNeeded(m_vm);
+    ASSERT_TRUE(notNeeded) << notNeeded.error().toString();
+    EXPECT_FALSE(notNeeded.value());
+    EXPECT_EQ(count("ConsolidateVMDisks_Task"), 0);
+}
+
+TEST_F(VSphereClientTest, DisksThatNeedItAreConsolidatedWithNoSnapshotToRemove)
+{
+    scriptLogin();
+    m_fake.queueForOperation("RetrievePropertiesEx",
+                             objectResponse("VirtualMachine", "vm-42", prop("runtime.consolidationNeeded", "true")));
+    m_fake.queueForOperation("RetrievePropertiesEx",
+                             objectResponse("Task", "task-8", prop("info.state", "success")));
+    m_fake.queueForOperation("ConsolidateVMDisks_Task",
+                             soapResponse("<ConsolidateVMDisks_TaskResponse xmlns=\"urn:vim25\"><returnval "
+                                          "type=\"Task\">task-8</returnval></ConsolidateVMDisks_TaskResponse>"));
+    auto client = VSphereClient::open(m_params);
+    ASSERT_TRUE(client) << client.error().toString();
+    auto merged = client.value()->consolidateDisksIfNeeded(m_vm);
+    ASSERT_TRUE(merged) << merged.error().toString();
+    EXPECT_TRUE(merged.value());
+    const auto* request = lastOf(m_fake, "ConsolidateVMDisks_Task");
+    ASSERT_NE(request, nullptr);
+    EXPECT_NE(request->body.find(">vm-42<"), std::string::npos) << request->body;
+}
+
 TEST_F(VSphereClientTest, DescribeChangeTrackingReportsCbtToolsAndPerDiskEligibility)
 {
     scriptLogin();

@@ -106,6 +106,25 @@ Result<Vim::MoRef> runTask(Vim::VimSession& session, pugi::xml_document& request
     return waitForVimTask(session, task, limits);
 }
 
+/// Runs `ConsolidateVMDisks_Task` when the VM's `runtime.consolidationNeeded` is set; true when it ran.
+Result<bool> consolidateIfNeeded(Vim::VimSession& session, const Vim::MoRef& vm)
+{
+    pugi::xml_document storage;
+    auto values = vmProperties(session, vm, {"runtime.consolidationNeeded"}, storage);
+    if (!values) {
+        return std::move(values).error();
+    }
+    if (!values.value()[0].text().as_bool()) {
+        return false;
+    }
+    logger()->warn("VM {} needs its disks consolidated; consolidating", vm.value);
+    pugi::xml_document request = Vim::makeVimRequest("ConsolidateVMDisks_Task", vm);
+    if (auto done = runTask(session, request, "ConsolidateVMDisks_Task", TaskWaitLimits::forDiskWork()); !done) {
+        return Error(done.error().code(), "consolidating the VM's disks failed: " + done.error().message());
+    }
+    return true;
+}
+
 struct Opened {
     Vim::VimSession* session = nullptr;
     Vim::MoRef vm;
@@ -207,24 +226,25 @@ Result<VSphereSnapshotRemoval> removeSnapshot(ClientConnection& connection, cons
 
     // A merge the host could not finish leaves the VM running on delta files with no snapshot to show for
     // them; vSphere flags it, and ConsolidateVMDisks_Task finishes the job.
+    auto consolidated = consolidateIfNeeded(session, opened.value().vm);
+    if (!consolidated) {
+        return Error(consolidated.error().code(),
+                     "snapshot " + snapshotMoref + " was removed but " + consolidated.error().message());
+    }
     VSphereSnapshotRemoval outcome;
-    pugi::xml_document storage;
-    auto values = vmProperties(session, opened.value().vm, {"runtime.consolidationNeeded"}, storage);
-    if (!values) {
-        return std::move(values).error();
-    }
-    if (values.value()[0].text().as_bool()) {
-        logger()->warn("VM {} needs consolidation after removing snapshot {}; consolidating",
-                       opened.value().vm.value, snapshotMoref);
-        pugi::xml_document consolidate = Vim::makeVimRequest("ConsolidateVMDisks_Task", opened.value().vm);
-        if (auto done = runTask(session, consolidate, "ConsolidateVMDisks_Task", TaskWaitLimits::forDiskWork()); !done) {
-            return Error(done.error().code(), "snapshot " + snapshotMoref +
-                                                  " was removed but consolidating the VM's disks failed: " +
-                                                  done.error().message());
-        }
-        outcome.consolidated = true;
-    }
+    outcome.consolidated = consolidated.value();
     return outcome;
+}
+
+Result<bool> consolidateDisksIfNeeded(ClientConnection& connection, const PublicVmLocator& vm)
+{
+    auto opened = openVm(connection, vm);
+    if (!opened) {
+        return std::move(opened).error();
+    }
+    Vim::VimSession& session = *opened.value().session;
+    const Vim::VimSession::IgnoreStop cleanup(session);
+    return consolidateIfNeeded(session, opened.value().vm);
 }
 
 Result<std::string> findVmMoref(ClientConnection& connection, const PublicVmLocator& vm)
