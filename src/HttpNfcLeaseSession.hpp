@@ -250,6 +250,12 @@ public:
     ///
     Error complete();
 
+    /// `HttpNfcLeaseAbort`, which ends the import and releases the VM it created.
+    /// Until then vCenter keeps every other task of that VM waiting, its deletion included.
+    /// Stops the keepalive thread first. Does nothing after a successful `complete()` or `abort()`.
+    ///
+    Error abort();
+
 private:
     HttpNfcLeaseSession(VimSession& session, MoRef lease, MoRef vm, std::vector<LeaseDeviceUrl> deviceUrls);
 
@@ -258,6 +264,7 @@ private:
     MoRef m_vm;
     std::vector<LeaseDeviceUrl> m_deviceUrls;
     bool m_completed = false;
+    bool m_aborted = false;
 
     std::thread m_keepAliveThread;
     std::atomic<bool> m_keepAliveRunning{false};

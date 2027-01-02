@@ -14,6 +14,7 @@
 #include <memory>
 #include <string>
 
+#include "TaskWait.hpp"
 #include "vsphere-soap/vim/VimSession.hpp"
 #include "vsphere-soap/vim/VimTypes.hpp"
 #include "vsphere-soap/Result.hpp"
@@ -82,5 +83,14 @@ private:
     std::string m_name;
     bool m_removed = false;
 };
+
+/// Merges the files of removed snapshots that are still on the disks of `vm`, and waits for it.
+/// Returns whether there were any.
+/// `RemoveSnapshot_Task` succeeds even when it leaves such files behind, as it does when ESXi cannot lock a disk file.
+/// So a failed merge is tried again.
+/// Fails with `ErrorCode::IoError` and vSphere's reason when `wait.patience` is over, with `ErrorCode::Cancelled` at
+/// a stop on the session.
+///
+Result<bool> mergeRemovedSnapshots(VimSession& session, const MoRef& vm, const RetryWait& wait = {});
 
 } // namespace VSphereSoap::Detail

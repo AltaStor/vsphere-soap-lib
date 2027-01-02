@@ -119,6 +119,11 @@ The snapshot `open()` takes is crash-consistent, or quiesced with `ConnectParams
 **Overwriting a disk in place resets CBT for the whole VM.** CBT is a setting of the VM, so the change ids of its
 other disks stop being valid as well, and each needs a full read next.
 
+**An upload whose connection is cut keeps its disk locked for about a minute.** ESXi does not close the file before.
+`VSphereDatastoreBackend` therefore ends a stopped upload properly instead of cutting it. Where that is not possible,
+`destroyPlaceholderVm()` and `finishFolderPutOverwrite()` wait until the file is free. An overwrite is always cut by a
+stop, and leaves a flat file that ends there: overwrite the disk again before anything else uses it.
+
 **Give every tool its own `ConnectParams::cbtSnapshotName`.** With CBT, `open()` takes a baseline snapshot and,
 before that, deletes any leftover snapshot of the same name that a killed run never removed. Two tools sharing a
 name delete each other's baseline; a tool that renames it can no longer clean up what its own earlier runs left.
@@ -296,7 +301,8 @@ docs/design.md         how each path works and what live testing found
   a powered-off and of a running VM; a backup of a given snapshot of a running VM, identical byte for byte to
   the VDDK's of the same snapshot; restores to a new standalone disk, to a new disk attached to a VM and in place
   over that disk, each read back and identical to its backup; an incremental against a change id from before
-  an overwrite, refused after the CBT reset.
+  an overwrite, refused after the CBT reset; restores stopped in the middle, of which no VM and no file is left;
+  an overwrite started again right after a stopped one, with the CBT reset that waits for the disk.
 - **Built as a subdirectory** of a separate consumer project, with the tool's log sink receiving the messages.
 - **Installed and used through `find_package`** by a consumer with its own `Error.hpp`, `Result.hpp` and
   `IDisk.hpp` ahead in its include path, adapting the disk classes to its own interface.

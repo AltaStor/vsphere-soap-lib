@@ -125,6 +125,9 @@ VSphereSoap::Result<VSphereFolderPutPrepResult> prepareFolderPutOverwrite(const 
 /// an incremental against an earlier change id would miss it.
 /// Changing CBT only takes effect at a snapshot, so CBT is turned off, a snapshot is taken and removed, CBT is
 /// turned back on, and a snapshot is taken and removed again.
+/// Right after another overwrite of the disk was cut off this takes up to a minute longer: ESXi keeps the disk file
+/// open for that long, and the reset is done again once it is free.
+/// A disk whose change id shows that its old tracking goes on is an error, since ESXi reports none itself.
 /// CBT is a setting of the whole VM, so the change ids of its other disks are reset too: their next backup has to
 /// be a full one.
 /// Fails with `ErrorCode::IoError` when a step fails; the error says which.

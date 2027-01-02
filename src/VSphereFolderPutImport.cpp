@@ -307,6 +307,29 @@ Result<VSphereFolderPutPrepResult> Detail::prepareFolderPutOverwrite(Detail::Cli
     return result;
 }
 
+namespace {
+
+// The file of a disk whose change tracking goes on from before: ESXi gives a disk another change id, apart from the
+// number after its slash, when it starts to track it anew. Empty when there is none.
+std::string diskWithOldTracking(const std::vector<Vim::VimDiskInfo>& before, const std::vector<Vim::VimDiskInfo>& now)
+{
+    const auto tracking = [](const Vim::VimDiskInfo& disk) {
+        const std::string id = disk.changeId.value_or("");
+        return id.substr(0, id.find('/'));
+    };
+    for (const auto& disk : now) {
+        const auto same = [&](const Vim::VimDiskInfo& old) {
+            return old.key == disk.key && !tracking(old).empty() && tracking(old) == tracking(disk);
+        };
+        if (std::any_of(before.begin(), before.end(), same)) {
+            return disk.rawFileName;
+        }
+    }
+    return {};
+}
+
+} // namespace
+
 Error Detail::finishFolderPutOverwrite(Detail::ClientConnection& connection, const Detail::PublicVmLocator& vm)
 {
     if (Error invalid = Detail::checkVmLocator(vm, "vm"); !invalid.ok()) {
@@ -346,29 +369,63 @@ Error Detail::finishFolderPutOverwrite(Detail::ClientConnection& connection, con
         return {};
     };
     // A snapshot taken and removed is what makes ESXi apply the change to the disk's tracking files.
+    bool wasInUse = false;
     const auto applyAtSnapshot = [&]() -> Error {
         auto snapshot = Detail::SnapshotScope::create(session, vmMoref.value(), "vsphere-soap-cbt-reset");
         if (!snapshot) {
             return std::move(snapshot).error();
         }
-        return {}; // removed by the scope here
+        if (Error left = snapshot.value()->remove(); !left.ok()) {
+            return left;
+        }
+        auto hadToMerge = Detail::mergeRemovedSnapshots(session, vmMoref.value());
+        if (!hadToMerge) {
+            return std::move(hadToMerge).error();
+        }
+        wasInUse = wasInUse || hadToMerge.value();
+        return {};
+    };
+    const auto reset = [&]() -> Error {
+        if (Error off = setChangeTracking(false); !off.ok()) {
+            return Error(ErrorCode::IoError,
+                         "disk overwritten, but turning CBT off to reset it failed: " + off.message());
+        }
+        if (Error applied = applyAtSnapshot(); !applied.ok()) {
+            return Error(ErrorCode::IoError, "disk overwritten and CBT turned off, but the snapshot that applies it "
+                                             "failed: " + applied.message());
+        }
+        if (Error on = setChangeTracking(true); !on.ok()) {
+            return Error(ErrorCode::IoError,
+                         "disk overwritten and CBT reset, but turning it back on failed: " + on.message());
+        }
+        if (Error applied = applyAtSnapshot(); !applied.ok()) {
+            return Error(ErrorCode::IoError, "disk overwritten and CBT turned back on, but the snapshot that applies "
+                                             "it failed: " + applied.message());
+        }
+        return {};
     };
 
     logger()->info("resetting changed block tracking of VM '{}' after its disk was overwritten", vmInfo.value().name);
-    if (Error off = setChangeTracking(false); !off.ok()) {
-        return Error(ErrorCode::IoError, "disk overwritten, but turning CBT off to reset it failed: " + off.message());
+    if (Error failed = reset(); !failed.ok()) {
+        return failed;
     }
-    if (Error applied = applyAtSnapshot(); !applied.ok()) {
-        return Error(ErrorCode::IoError, "disk overwritten and CBT turned off, but the snapshot that applies it "
-                                         "failed: " + applied.message());
+    // ESXi keeps the tracking file of a disk whose files are in use when CBT is turned off. They are free by now.
+    if (wasInUse) {
+        logger()->info("a disk of VM '{}' was still in use, resetting its changed block tracking again",
+                       vmInfo.value().name);
+        if (Error failed = reset(); !failed.ok()) {
+            return failed;
+        }
     }
-    if (Error on = setChangeTracking(true); !on.ok()) {
-        return Error(ErrorCode::IoError,
-                     "disk overwritten and CBT reset, but turning it back on failed: " + on.message());
+
+    // ESXi reports no error when it keeps the old tracking, and a backup would then miss what was overwritten.
+    auto now = inventory.describeVm(vmMoref.value());
+    if (!now) {
+        return Error(now.error().code(), "disk overwritten, but whether its CBT was reset cannot be told: " +
+                                             now.error().message());
     }
-    if (Error applied = applyAtSnapshot(); !applied.ok()) {
-        return Error(ErrorCode::IoError, "disk overwritten and CBT turned back on, but the snapshot that applies it "
-                                         "failed: " + applied.message());
+    if (const std::string kept = diskWithOldTracking(vmInfo.value().disks, now.value().disks); !kept.empty()) {
+        return Error(ErrorCode::IoError, "disk overwritten, but CBT of '" + kept + "' was not reset");
     }
     return {};
 }

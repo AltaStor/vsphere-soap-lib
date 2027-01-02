@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "ClientOperations.hpp"
+#include "DiskAttach.hpp"
 #include "HttpNfcLeaseSession.hpp"
 #include "vsphere-soap/vim/HttpTransportAdapter.hpp"
 #include "vsphere-soap/vim/SoapClient.hpp"
@@ -194,20 +195,7 @@ Error VSphereImportSession::destroyPlaceholderVm()
     const Vim::MoRef vm{"VirtualMachine", m_impl->m_vmId};
     logger()->info("destroying placeholder VM {} (upload failed or was cancelled -- deleting its files too)",
                     vm.value);
-    pugi::xml_document request = Vim::makeVimRequest("Destroy_Task", vm);
-    auto callResult = m_impl->m_session->call(request.document_element());
-    if (!callResult) {
-        return std::move(callResult).error();
-    }
-    const Vim::MoRef task = Vim::parseMoRef(Vim::soapBodyContent(callResult.value()).child("returnval"));
-    if (task.empty()) {
-        return Error(ErrorCode::InvalidFormat, "Destroy_Task response missing task MoRef");
-    }
-    Result<Vim::MoRef> waited = Detail::waitForVimTask(*m_impl->m_session, task);
-    if (!waited) {
-        return std::move(waited).error();
-    }
-    return {};
+    return Detail::removeGivenUpPlaceholder(*m_impl->m_session, vm, [this] { return m_impl->m_lease->abort(); });
 }
 
 } // namespace VSphereSoap

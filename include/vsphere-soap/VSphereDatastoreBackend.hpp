@@ -101,8 +101,9 @@ struct VSphereDatastoreBackendParams {
     ///
     std::chrono::seconds perOperationTimeout{300};
 
-    /// Ends the upload with `ErrorCode::Cancelled` within a fraction of a second of a stop, also while the server
-    /// takes no data.
+    /// Ends `writeAt()` and `flush()` with `ErrorCode::Cancelled` within a fraction of a second of a stop, also while
+    /// the server takes no data. The destructor then ends the upload itself: at once as a rule, by cutting the
+    /// connection when the server has not answered within five seconds.
     std::stop_token stopToken;
 };
 

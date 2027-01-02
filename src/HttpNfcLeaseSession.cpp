@@ -251,15 +251,25 @@ HttpNfcLeaseSession::HttpNfcLeaseSession(VimSession& session, MoRef lease, MoRef
 
 HttpNfcLeaseSession::~HttpNfcLeaseSession()
 {
-    stopKeepAlive();
-    if (!m_completed && !m_lease.empty()) {
-        try {
-            pugi::xml_document request = makeVimRequest("HttpNfcLeaseAbort", m_lease);
-            (void)m_session.call(request.document_element());
-        } catch (...) {
-            // Never propagate out of a destructor: matches SnapshotScope.
-        }
+    try {
+        (void)abort();
+    } catch (...) {
+        // Never propagate out of a destructor: matches SnapshotScope.
     }
+}
+
+Error HttpNfcLeaseSession::abort()
+{
+    stopKeepAlive();
+    if (m_completed || m_aborted || m_lease.empty()) {
+        return {};
+    }
+    pugi::xml_document request = makeVimRequest("HttpNfcLeaseAbort", m_lease);
+    if (auto result = m_session.call(request.document_element()); !result) {
+        return std::move(result).error();
+    }
+    m_aborted = true;
+    return {};
 }
 
 void HttpNfcLeaseSession::startKeepAlive(std::function<int()> percentComplete, std::chrono::seconds interval)

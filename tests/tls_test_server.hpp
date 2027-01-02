@@ -62,6 +62,22 @@ public:
             return request;
         }
 
+        /// The next request with a chunked body, up to the chunk that ends it; empty when the client goes before.
+        std::string readChunkedRequest()
+        {
+            boost::system::error_code ec;
+            const std::size_t length = boost::asio::read_until(m_stream, boost::asio::dynamic_buffer(m_pending),
+                                                               "\r\n0\r\n\r\n", ec);
+            if (ec) {
+                return {};
+            }
+            std::string request = m_pending.substr(0, length);
+            m_pending.erase(0, length);
+            const std::lock_guard lock(m_server.m_mutex);
+            m_server.m_requests.push_back(request);
+            return request;
+        }
+
         void send(std::string_view text)
         {
             boost::system::error_code ec;

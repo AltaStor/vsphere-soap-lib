@@ -8,6 +8,7 @@
 #include <optional>
 
 #include "SoapLog.hpp"
+#include "StopWait.hpp"
 #include "TaskWait.hpp"
 #include "vsphere-soap/Error.hpp"
 
@@ -67,34 +68,14 @@ std::optional<MoRef> findSnapshotTreeNodeByName(pugi::xml_node treeNode, const s
 Result<std::optional<MoRef>> findExistingSnapshotByName(VimSession& session, const MoRef& vm,
                                                            const std::string& name)
 {
-    pugi::xml_document request = makeVimRequest("RetrievePropertiesEx", session.propertyCollector());
-    pugi::xml_node op = request.document_element();
-    pugi::xml_node specSet = op.append_child("specSet");
-    pugi::xml_node propSet = specSet.append_child("propSet");
-    propSet.append_child("type").text() = "VirtualMachine";
-    propSet.append_child("all").text() = "false";
-    propSet.append_child("pathSet").text() = "snapshot";
-    pugi::xml_node objectSet = specSet.append_child("objectSet");
-    pugi::xml_node obj = objectSet.append_child("obj");
-    obj.append_attribute("type") = vm.type.c_str();
-    obj.text() = vm.value.c_str();
-    op.append_child("options");
-
-    auto callResult = session.call(op);
-    if (!callResult) {
-        return std::move(callResult).error();
+    auto response = retrieveVmProperty(session, vm, "snapshot");
+    if (!response) {
+        return std::move(response).error();
     }
-
-    const pugi::xml_node objectContent = returnval(soapBodyContent(callResult.value())).child("objects");
-    for (pugi::xml_node prop = objectContent.child("propSet"); prop; prop = prop.next_sibling("propSet")) {
-        if (std::string(prop.child("name").text().as_string()) != "snapshot") {
-            continue;
-        }
-        const pugi::xml_node val = prop.child("val");
-        for (pugi::xml_node root = val.child("rootSnapshotList"); root; root = root.next_sibling("rootSnapshotList")) {
-            if (auto found = findSnapshotTreeNodeByName(root, name)) {
-                return found;
-            }
+    const pugi::xml_node val = propertyValue(response.value(), "snapshot");
+    for (pugi::xml_node root = val.child("rootSnapshotList"); root; root = root.next_sibling("rootSnapshotList")) {
+        if (auto found = findSnapshotTreeNodeByName(root, name)) {
+            return found;
         }
     }
     return std::optional<MoRef>{};
@@ -196,6 +177,45 @@ SnapshotScope::~SnapshotScope()
         }
     } catch (...) {
         // Never propagate out of a destructor.
+    }
+}
+
+Result<bool> mergeRemovedSnapshots(VimSession& session, const MoRef& vm, const RetryWait& wait)
+{
+    const auto deadline = std::chrono::steady_clock::now() + wait.patience;
+    Error failed;
+    for (bool first = true;; first = false) {
+        auto response = retrieveVmProperty(session, vm, "runtime.consolidationNeeded");
+        if (!response) {
+            return std::move(response).error();
+        }
+        if (!propertyValue(response.value(), "runtime.consolidationNeeded").text().as_bool()) {
+            return !first;
+        }
+        if (first) {
+            logger()->info("a removed snapshot of {} is still on its disks, merging it", vm.value);
+        } else if (std::chrono::steady_clock::now() >= deadline) {
+            return Error(ErrorCode::IoError, "a removed snapshot of VM " + vm.value + " is still on its disks: " +
+                                                 (failed.ok() ? "vSphere does not merge it" : failed.message()));
+        }
+        if (!sleepUnlessStopped(wait.pause, session.stopToken())) {
+            return Error(ErrorCode::Cancelled, "stopped while a removed snapshot of VM " + vm.value + " was merged");
+        }
+
+        const pugi::xml_document request = makeVimRequest("ConsolidateVMDisks_Task", vm);
+        auto started = session.call(request.document_element());
+        if (!started) {
+            return std::move(started).error();
+        }
+        const MoRef task = parseMoRef(soapBodyContent(started.value()).child("returnval"));
+        if (task.empty()) {
+            return Error(ErrorCode::InvalidFormat, "ConsolidateVMDisks_Task response missing task MoRef");
+        }
+        auto merged = waitForVimTask(session, task, TaskWaitLimits::forDiskWork());
+        failed = merged ? Error() : std::move(merged).error();
+        if (failed.code() == ErrorCode::Cancelled) {
+            return failed;
+        }
     }
 }
 

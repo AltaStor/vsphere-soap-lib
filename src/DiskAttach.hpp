@@ -17,10 +17,12 @@
 // None of these four VIM operations exist anywhere else in this codebase yet.
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
 
+#include "TaskWait.hpp"
 #include "vsphere-soap/vim/VimInventory.hpp"
 #include "vsphere-soap/vim/VimSession.hpp"
 #include "vsphere-soap/vim/VimTypes.hpp"
@@ -174,6 +176,14 @@ Result<DiskAttachResult> attachDiskFile(VimSession& session, const MoRef& target
 ///
 Error deleteDatastoreFile(VimSession& session, const std::string& name,
                                                  const MoRef& datacenter);
+
+/// Removes the placeholder VM of an import that was given up, with its files.
+/// `abortImport` ends the import. Without it vCenter keeps the deletion waiting until the lease expires, after about
+/// five minutes. An aborted import takes its VM with it, and leaves the VM's folder behind when ESXi still has the
+/// disk open: the folder is deleted here then, which is tried again for as long as `wait` says.
+///
+Error removeGivenUpPlaceholder(VimSession& session, const MoRef& vm, const std::function<Error()>& abortImport,
+                               const RetryWait& wait = {});
 
 /// `FileManager.MakeDirectory` (with `createParentDirectories=true`): creates a directory at `name`
 /// ("[datastore] relative/path"), used by `checkDatastoreWriteAccess` (VSphereVmNetworkInfo.hpp) as

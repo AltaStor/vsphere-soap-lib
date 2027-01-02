@@ -775,6 +775,49 @@ Error removeUploaded(VimSession& session, const MoRef& placeholderVm, std::strin
     return removePlaceholder(session, placeholderVm, folder, datacenter.value());
 }
 
+} // namespace
+
+Error removeGivenUpPlaceholder(VimSession& session, const MoRef& vm, const std::function<Error()>& abortImport,
+                               const RetryWait& wait)
+{
+    // Where its files are can only be asked while the VM exists. When that fails the import isn't aborted, so that
+    // nothing is left where nobody looks for it.
+    std::string folder;
+    MoRef datacenter;
+    VimInventory inventory(session);
+    if (auto info = inventory.describeVm(vm); info) {
+        folder = dirOf(info.value().vmPathName);
+    }
+    if (auto found = inventory.resolveDatacenterMoRef(vm); found) {
+        datacenter = found.value();
+    }
+    if (!folder.empty() && !datacenter.empty()) {
+        if (Error aborted = abortImport(); !aborted.ok()) {
+            logger()->warn("aborting the import of placeholder VM {} failed: {}", vm.value, aborted.toString());
+        }
+    }
+
+    auto deleted = destroyVm(session, vm);
+    if (!deleted) {
+        return std::move(deleted).error();
+    }
+    if (deleted.value() || folder.empty() || datacenter.empty()) {
+        return {};
+    }
+    const auto deadline = std::chrono::steady_clock::now() + wait.patience;
+    for (;;) {
+        Error left = deleteDatastoreFile(session, folder, datacenter);
+        if (left.ok() || left.message().find("was not found") != std::string::npos) {
+            return {};
+        }
+        if (std::chrono::steady_clock::now() >= deadline || !sleepUnlessStopped(wait.pause, session.stopToken())) {
+            return Error(left.code(), "folder " + folder + " could not be deleted: " + left.message());
+        }
+    }
+}
+
+namespace {
+
 /// Where the uploaded disk is while `attachUploadedDisk()` works on it.
 struct UploadedPlace
 {

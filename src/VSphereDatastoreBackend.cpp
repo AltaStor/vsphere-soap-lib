@@ -9,9 +9,11 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <thread>
 #include <utility>
 
@@ -54,6 +56,9 @@ constexpr std::size_t kMaxQueuedChunks = 4;
 // something: a third of the ~60 s ESXi tolerates (confirmed live: 45 s of silence is accepted, 70 s
 // aborts the connection), leaving room for a slow source read between two checks.
 constexpr std::chrono::seconds kIdleKeepAliveAfter{20};
+
+// How long a server may take to end an upload that is given up. Its connection is cut after that.
+constexpr std::chrono::seconds kGiveUpWithin{5};
 
 struct ParsedHttpsUrl {
     std::string host;
@@ -145,12 +150,25 @@ public:
     std::condition_variable m_cv;
     std::deque<std::vector<std::byte>> m_queue;
     bool m_eofRequested = false;
-    bool m_aborted = false;
+    bool m_aborted = false;    // no more data is taken or sent
+    bool m_endedShort = false; // the body ended before all of its data
+    bool m_canEndShort = false; // no length was announced, so the body may end anywhere
     bool m_uploadThreadDone = false;
     Result<HttpResponse> m_uploadResult = Error(ErrorCode::IoError, "upload thread has not finished yet");
     std::thread m_uploadThread;
+    std::stop_source m_cut; // cuts the connection
+    std::optional<std::stop_callback<std::function<void()>>> m_onStop;
 
     bool m_flushed = false;
+
+    void abort()
+    {
+        const std::lock_guard<std::mutex> lock(m_mutex);
+        m_aborted = true;
+        m_cv.notify_all();
+    }
+
+    static Error stopped() { return Error(ErrorCode::Cancelled, "stopped while uploading to the datastore"); }
 
     // Called from writeAt()/flush() (the caller's thread) with a fully batched chunk ready to go out
     // over the wire.
@@ -160,7 +178,10 @@ public:
     Error pushChunk(std::vector<std::byte> chunk)
     {
         std::unique_lock<std::mutex> lock(m_mutex);
-        m_cv.wait(lock, [&] { return m_queue.size() < kMaxQueuedChunks || m_uploadThreadDone; });
+        m_cv.wait(lock, [&] { return m_queue.size() < kMaxQueuedChunks || m_uploadThreadDone || m_aborted; });
+        if (m_aborted) {
+            return stopped();
+        }
         if (m_uploadThreadDone) {
             return m_uploadResult ? Error(ErrorCode::IoError, "VSphereDatastoreBackend: upload already finished; "
                                                               "cannot accept more data")
@@ -179,8 +200,10 @@ public:
         std::unique_lock<std::mutex> lock(m_mutex);
         m_cv.wait(lock, [&] { return !m_queue.empty() || m_eofRequested || m_aborted; });
         if (m_aborted) {
-            return Error(ErrorCode::Cancelled, "VSphereDatastoreBackend: upload aborted (destroyed without a "
-                                                 "successful flush())");
+            // The server closes the disk at once when the body ends. After a cut connection ESXi keeps it open for
+            // about a minute, in which neither the disk nor its VM can be deleted.
+            m_endedShort = true;
+            return m_canEndShort ? Result<std::vector<std::byte>>(std::vector<std::byte>{}) : stopped();
         }
         if (!m_queue.empty()) {
             auto chunk = std::move(m_queue.front());
@@ -243,14 +266,13 @@ VSphereDatastoreBackend::~VSphereDatastoreBackend()
         // early
         return;
     }
-    if (!m_impl->m_flushed) {
-        {
-            std::lock_guard<std::mutex> lock(m_impl->m_mutex);
-            m_impl->m_aborted = true;
-            m_impl->m_cv.notify_all();
-        }
-    }
     if (m_impl->m_uploadThread.joinable()) {
+        m_impl->abort();
+        {
+            std::unique_lock<std::mutex> lock(m_impl->m_mutex);
+            m_impl->m_cv.wait_for(lock, kGiveUpWithin, [&] { return m_impl->m_uploadThreadDone; });
+        }
+        m_impl->m_cut.request_stop();
         m_impl->m_uploadThread.join();
     }
 }
@@ -302,7 +324,8 @@ Result<std::unique_ptr<VSphereDatastoreBackend>> VSphereDatastoreBackend::open(V
     auto impl = std::make_unique<Impl>();
     impl->m_transport = std::make_unique<HttpTransportAdapter>(url.host, url.port, params.verifyTlsCertificate,
                                                                 params.pinnedThumbprint);
-    impl->m_transport->setStopToken(params.stopToken);
+    impl->m_transport->setStopToken(impl->m_cut.get_token());
+    impl->m_canEndShort = !contentLength;
     impl->m_putTarget = url.target;
     impl->m_virtualSizeBytes = params.virtualSizeBytes;
     impl->m_grainSizeBytes = params.grainSizeSectors * StreamOptimizedVmdkEncoder::kSectorSizeBytes;
@@ -388,10 +411,11 @@ Result<std::unique_ptr<VSphereDatastoreBackend>> VSphereDatastoreBackend::open(V
                                                               contentLength);
 
         std::lock_guard<std::mutex> lock(rawImpl->m_mutex);
-        rawImpl->m_uploadResult = std::move(result);
+        rawImpl->m_uploadResult = rawImpl->m_endedShort ? Result<HttpResponse>(Impl::stopped()) : std::move(result);
         rawImpl->m_uploadThreadDone = true;
         rawImpl->m_cv.notify_all();
     });
+    impl->m_onStop.emplace(params.stopToken, [rawImpl] { rawImpl->abort(); });
 
     return std::unique_ptr<VSphereDatastoreBackend>(new VSphereDatastoreBackend(std::move(impl)));
 }
@@ -490,9 +514,14 @@ Error VSphereDatastoreBackend::flush()
         m_impl->m_eofRequested = true;
         m_impl->m_cv.notify_all();
     }
-    if (m_impl->m_uploadThread.joinable()) {
-        m_impl->m_uploadThread.join();
+    {
+        std::unique_lock<std::mutex> lock(m_impl->m_mutex);
+        m_impl->m_cv.wait(lock, [&] { return m_impl->m_uploadThreadDone || m_impl->m_aborted; });
+        if (!m_impl->m_uploadThreadDone) {
+            return Impl::stopped(); // the destructor ends the upload
+        }
     }
+    m_impl->m_uploadThread.join();
 
     if (!pendingResult.ok()) {
         return pendingResult;

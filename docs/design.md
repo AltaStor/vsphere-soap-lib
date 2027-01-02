@@ -161,7 +161,7 @@ powered off; hot-add has not been tested.
 
 | Failure | State left | Handling |
 |---|---|---|
-| Upload fails or is cancelled | Placeholder with a partial disk, lease open | The caller destroys the placeholder with `destroyPlaceholderVm()`; nothing useful was produced |
+| Upload fails or is cancelled | Placeholder with a partial disk, lease open | The caller removes it with `destroyPlaceholderVm()`; nothing useful was produced. The lease is aborted first, since vCenter keeps the deletion waiting behind it for about five minutes. An aborted import takes its VM with it, but leaves the folder when ESXi still has the disk open, so the folder is deleted then |
 | `HttpNfcLeaseComplete` fails | Placeholder with a fully written disk | Reported, nothing deleted |
 | Detach fails | Placeholder still owns the disk | Reported with the placeholder's id; safe to retry the whole attach |
 | Stopped before the move | Nothing | The placeholder and the uploaded disk are removed; reported as `Cancelled`, or with what could not be removed |

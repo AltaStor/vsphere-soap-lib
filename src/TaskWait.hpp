@@ -14,12 +14,14 @@
 
 #include "vsphere-soap/vim/VimSession.hpp"
 #include "vsphere-soap/vim/VimTypes.hpp"
+#include "vsphere-soap/Error.hpp"
 #include "vsphere-soap/Result.hpp"
 
 namespace VSphereSoap::Detail {
 
 using namespace VSphereSoap::Vim;
 
+using VSphereSoap::Error;
 using VSphereSoap::Result;
 
 struct TaskWaitLimits {
@@ -58,5 +60,26 @@ struct TaskWaitLimits {
 /// `ErrorCode::Cancelled` too, and the task may still finish.
 ///
 Result<MoRef> waitForVimTask(VimSession& session, const MoRef& task, const TaskWaitLimits& limits = {});
+
+/// How long something that fails while ESXi still has a file open is tried again. It keeps one open for about a minute
+/// after an upload into it was cut off.
+struct RetryWait {
+    std::chrono::milliseconds patience{std::chrono::minutes(3)};
+    std::chrono::milliseconds pause{std::chrono::seconds(3)}; ///< between two tries
+};
+
+/// Asks for one property of `vm`; `propertyValue()` finds it in the answer.
+/// A VM that does not exist is an error, or with `mayBeGone` an answer without any object.
+Result<pugi::xml_document> retrieveVmProperty(VimSession& session, const MoRef& vm, const std::string& path,
+                                              bool mayBeGone = false);
+
+/// The `val` of a property in the answer to `retrieveVmProperty()`, empty when the VM has none.
+pugi::xml_node propertyValue(const pugi::xml_document& response, const std::string& path);
+
+/// `Destroy_Task`: deletes a VM and its files, and waits for it.
+/// True when it did, false when the VM was gone by then: an aborted import takes its VM with it, which can come
+/// before this task, or between its start and its turn.
+///
+Result<bool> destroyVm(VimSession& session, const MoRef& vm);
 
 } // namespace VSphereSoap::Detail

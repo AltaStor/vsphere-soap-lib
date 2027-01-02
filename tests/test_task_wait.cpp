@@ -214,6 +214,108 @@ TEST_F(TaskWaitTest, ALostConnectionIsAskedAgainForAWhile)
     EXPECT_GE(count("RetrievePropertiesEx"), 2);
 }
 
+HttpResponse gone()
+{
+    HttpResponse response = soapResponse("<soapenv:Fault><faultstring>The object has already been deleted or has not "
+                                         "been completely created</faultstring><detail><ManagedObjectNotFoundFault "
+                                         "xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" "
+                                         "xsi:type=\"ManagedObjectNotFound\"/></detail></soapenv:Fault>");
+    response.status = 500;
+    return response;
+}
+
+constexpr Detail::RetryWait kShortWait{std::chrono::milliseconds(300), std::chrono::milliseconds(20)};
+
+HttpResponse noSuchVm() { return soapResponse("<RetrievePropertiesExResponse xmlns=\"urn:vim25\"/>"); }
+
+TEST_F(TaskWaitTest, AVmIsDeleted)
+{
+    m_fake.queueForOperation("Destroy_Task", taskStarted("Destroy_Task", "task-1"));
+    poll(running(0));
+    poll(properties({{"info.state", "success"}}));
+    const Result<bool> deleted = Detail::destroyVm(*m_session, MoRef{"VirtualMachine", "vm-1"});
+    ASSERT_TRUE(deleted) << deleted.error().toString();
+    EXPECT_TRUE(deleted.value());
+}
+
+TEST_F(TaskWaitTest, AVmThatIsGoneIsNoError)
+{
+    const MoRef vm{"VirtualMachine", "vm-1"};
+
+    // Gone before the deletion is asked for.
+    m_fake.queueForOperation("Destroy_Task", gone());
+    poll(noSuchVm());
+    const Result<bool> before = Detail::destroyVm(*m_session, vm);
+    ASSERT_TRUE(before) << before.error().toString();
+    EXPECT_FALSE(before.value());
+
+    // Gone while the deletion waited for its turn.
+    m_fake.forgetOperation("Destroy_Task");
+    m_fake.forgetOperation("RetrievePropertiesEx");
+    m_fake.queueForOperation("Destroy_Task", taskStarted("Destroy_Task", "task-1"));
+    poll(failed("The object has already been deleted or has not been completely created"));
+    poll(noSuchVm());
+    const Result<bool> meanwhile = Detail::destroyVm(*m_session, vm);
+    ASSERT_TRUE(meanwhile) << meanwhile.error().toString();
+    EXPECT_FALSE(meanwhile.value());
+}
+
+TEST_F(TaskWaitTest, AVmThatCannotBeDeletedIsAnError)
+{
+    m_fake.queueForOperation("Destroy_Task", taskStarted("Destroy_Task", "task-1"));
+    poll(failed("The operation is not allowed in the current state."));
+    poll(properties({{"name", "placeholder"}}));
+    const Result<bool> kept = Detail::destroyVm(*m_session, MoRef{"VirtualMachine", "vm-1"});
+    ASSERT_FALSE(kept);
+    EXPECT_EQ(kept.error().code(), ErrorCode::IoError);
+    EXPECT_NE(kept.error().message().find("not allowed in the current state"), std::string::npos)
+        << kept.error().message();
+}
+
+HttpResponse mergeNeeded(bool needed)
+{
+    return properties({{"runtime.consolidationNeeded", needed ? "true" : "false"}});
+}
+
+TEST_F(TaskWaitTest, ARemovedSnapshotIsMergedOnceItsDiskIsNoLongerInUse)
+{
+    const MoRef vm{"VirtualMachine", "vm-1"};
+
+    // Nothing is left behind.
+    poll(mergeNeeded(false));
+    const Result<bool> clean = Detail::mergeRemovedSnapshots(*m_session, vm, kShortWait);
+    ASSERT_TRUE(clean) << clean.error().toString();
+    EXPECT_FALSE(clean.value());
+    EXPECT_EQ(count("ConsolidateVMDisks_Task"), 0);
+
+    // The disk is in use at the first try and free at the second.
+    m_fake.forgetOperation("RetrievePropertiesEx");
+    m_fake.queueForOperation("ConsolidateVMDisks_Task", taskStarted("ConsolidateVMDisks_Task", "task-1"));
+    m_fake.queueForOperation("ConsolidateVMDisks_Task", taskStarted("ConsolidateVMDisks_Task", "task-1"));
+    poll(mergeNeeded(true));
+    poll(failed("One or more disks are busy."));
+    poll(mergeNeeded(true));
+    poll(properties({{"info.state", "success"}}));
+    poll(mergeNeeded(false));
+    const Result<bool> merged = Detail::mergeRemovedSnapshots(*m_session, vm, kShortWait);
+    ASSERT_TRUE(merged) << merged.error().toString();
+    EXPECT_TRUE(merged.value());
+    EXPECT_EQ(count("ConsolidateVMDisks_Task"), 2);
+}
+
+TEST_F(TaskWaitTest, ARemovedSnapshotThatCannotBeMergedIsAnError)
+{
+    for (int i = 0; i < 50; ++i) {
+        m_fake.queueForOperation("ConsolidateVMDisks_Task", taskStarted("ConsolidateVMDisks_Task", "task-1"));
+        poll(mergeNeeded(true));
+        poll(failed("One or more disks are busy."));
+    }
+    const auto left = Detail::mergeRemovedSnapshots(*m_session, MoRef{"VirtualMachine", "vm-1"}, kShortWait);
+    ASSERT_FALSE(left);
+    EXPECT_EQ(left.error().code(), ErrorCode::IoError);
+    EXPECT_NE(left.error().message().find("One or more disks are busy"), std::string::npos) << left.error().message();
+}
+
 HttpResponse initializing(int percent)
 {
     return properties({{"state", "initializing"}, {"initializeProgress", std::to_string(percent)}});
@@ -377,6 +479,83 @@ TEST_F(TaskWaitTest, AStopBeforeAnAttachRemovesNoVmWithoutExactlyOneDisk)
         EXPECT_EQ(count("UnregisterVM"), 0);
         EXPECT_EQ(count("DeleteDatastoreFile_Task"), 0);
     }
+}
+
+// An import that was given up, on a VM whose files are in the folder "[ds] upload".
+class GivenUpImportTest : public TaskWaitTest
+{
+protected:
+    void vmIn(const std::string& folder)
+    {
+        poll(properties({{"name", "upload"}, {"config.files.vmPathName", folder + "upload.vmx"}}));
+        poll(objectProperties("VirtualMachine", "vm-9",
+                              "<propSet><name>parent</name><val type=\"Datacenter\">datacenter-2</val></propSet>"));
+        poll(objectProperties("Datacenter", "datacenter-2", "<propSet><name>name</name><val>dc</val></propSet>"));
+    }
+
+    Error remove()
+    {
+        m_fake.queueForOperation("DeleteDatastoreFile_Task", taskStarted("DeleteDatastoreFile_Task", "task-3"));
+        return Detail::removeGivenUpPlaceholder(
+            *m_session, MoRef{"VirtualMachine", "vm-9"},
+            [this]() -> Error {
+                ++m_aborts;
+                EXPECT_EQ(count("Destroy_Task"), 0) << "the import has to end before the VM can be deleted";
+                return {};
+            },
+            kShortWait);
+    }
+
+    int m_aborts = 0;
+};
+
+TEST_F(GivenUpImportTest, AnAbortedImportTakesItsVmAndFilesWithIt)
+{
+    vmIn("[ds] upload/");
+    m_fake.queueForOperation("Destroy_Task", gone());
+    poll(noSuchVm());
+    poll(failed("File [ds] upload was not found"));
+    const Error removed = remove();
+    EXPECT_TRUE(removed.ok()) << removed.toString();
+    EXPECT_EQ(m_aborts, 1);
+}
+
+TEST_F(GivenUpImportTest, AFolderWhoseDiskIsStillOpenIsDeletedLater)
+{
+    vmIn("[ds] upload/");
+    m_fake.queueForOperation("Destroy_Task", gone());
+    poll(noSuchVm());
+    poll(failed("Cannot delete file [ds] upload"));
+    poll(failed("Cannot delete file [ds] upload"));
+    poll(properties({{"info.state", "success"}}));
+    const Error removed = remove();
+    EXPECT_TRUE(removed.ok()) << removed.toString();
+    EXPECT_EQ(count("DeleteDatastoreFile_Task"), 3);
+}
+
+TEST_F(GivenUpImportTest, AFolderThatCannotBeDeletedIsNamed)
+{
+    vmIn("[ds] upload/");
+    m_fake.queueForOperation("Destroy_Task", gone());
+    poll(noSuchVm());
+    poll(failed("Cannot delete file [ds] upload"));
+    const Error removed = remove();
+    EXPECT_EQ(removed.code(), ErrorCode::IoError);
+    EXPECT_NE(removed.message().find("folder [ds] upload could not be deleted"), std::string::npos)
+        << removed.message();
+}
+
+// Nobody would find the files then, so the deletion waits for the end of the lease, which takes them with it.
+TEST_F(GivenUpImportTest, AnImportWithoutAKnownFolderIsNotAborted)
+{
+    vmIn("[ds] ");
+    m_fake.queueForOperation("Destroy_Task", taskStarted("Destroy_Task", "task-1"));
+    poll(properties({{"info.state", "success"}}));
+    const Error removed = remove();
+    EXPECT_TRUE(removed.ok()) << removed.toString();
+    EXPECT_EQ(m_aborts, 0);
+    EXPECT_EQ(count("Destroy_Task"), 1);
+    EXPECT_EQ(count("DeleteDatastoreFile_Task"), 0);
 }
 
 } // namespace

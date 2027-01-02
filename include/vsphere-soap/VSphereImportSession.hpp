@@ -156,7 +156,10 @@ public:
     /// See `HttpNfcLeaseSession::complete()`: forwarded verbatim.
     VSphereSoap::Error complete();
 
-    /// `Destroy_Task` on the placeholder VM, unlike `UnregisterVM` (used on the success path, after
+    /// Ends the import, unless `complete()` did, and deletes the placeholder VM with its files.
+    /// Destroy the upload's `VSphereDatastoreBackend` first: it ends the upload so that ESXi closes the disk. After an
+    /// upload that broke off ESXi keeps the disk open for about a minute, and this call waits for it.
+    /// This is `Destroy_Task` on the placeholder VM: unlike `UnregisterVM` (used on the success path, after
     /// the disk has already been moved out into the target VM's own folder), this also deletes its files
     /// from the datastore.
     /// Callers must use this, not rely on any implicit cleanup, when the upload itself failed or was

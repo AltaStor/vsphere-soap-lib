@@ -584,5 +584,83 @@ TEST_F(VSphereClientTest, DescribeChangeTrackingReportsCbtToolsAndPerDiskEligibi
     EXPECT_NE(vm.value().disks[1].cbtUnsupportedReason.find("independent"), std::string::npos);
 }
 
+// Everything the reset of change tracking asks a VM and its tasks for.
+HttpResponse trackedVm(const std::string& changeId, bool mergeNeeded = false)
+{
+    const std::string disk =
+        "<VirtualDevice xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"VirtualDisk\">"
+        "<key>2000</key><controllerKey>1000</controllerKey><unitNumber>0</unitNumber>"
+        "<capacityInBytes>67108864</capacityInBytes>"
+        "<backing xsi:type=\"VirtualDiskFlatVer2BackingInfo\"><fileName>[ds] vm/vm.vmdk</fileName>"
+        "<diskMode>persistent</diskMode><changeId>" + changeId + "</changeId></backing></VirtualDevice>";
+    return objectResponse("VirtualMachine", "vm-42",
+                          prop("name", "web01") + prop("runtime.powerState", "poweredOff") +
+                              prop("config.changeTrackingEnabled", "true") + prop("config.hardware.device", disk) +
+                              prop("runtime.consolidationNeeded", mergeNeeded ? "true" : "false") +
+                              prop("info.state", "success") +
+                              "<propSet><name>info.result</name><val type=\"VirtualMachineSnapshot\">snapshot-1</val>"
+                              "</propSet>");
+}
+
+class ChangeTrackingResetTest : public VSphereClientTest {
+protected:
+    void SetUp() override
+    {
+        VSphereClientTest::SetUp();
+        scriptLogin();
+        for (const std::string operation :
+             {"ReconfigVM_Task", "CreateSnapshot_Task", "RemoveSnapshot_Task", "ConsolidateVMDisks_Task"}) {
+            m_fake.queueForOperation(operation, soapResponse("<" + operation + "Response xmlns=\"urn:vim25\"><returnval "
+                                                             "type=\"Task\">task-1</returnval></" + operation +
+                                                             "Response>"));
+        }
+    }
+
+    void answer(HttpResponse vm) { m_fake.queueForOperation("RetrievePropertiesEx", std::move(vm)); }
+
+    Error finishOverwrite()
+    {
+        auto client = VSphereClient::open(m_params);
+        return client ? client.value()->finishFolderPutOverwrite(m_vm) : client.error();
+    }
+};
+
+TEST_F(ChangeTrackingResetTest, TrackingIsTurnedOffAndOnWithASnapshotForEach)
+{
+    answer(trackedVm("52 aa bb/12"));
+    answer(trackedVm("52 cc dd/1"));
+    const Error finished = finishOverwrite();
+    EXPECT_TRUE(finished.ok()) << finished.toString();
+    EXPECT_EQ(count("ReconfigVM_Task"), 2);
+    EXPECT_EQ(count("CreateSnapshot_Task"), 2);
+    EXPECT_EQ(count("RemoveSnapshot_Task"), 2);
+    EXPECT_EQ(count("ConsolidateVMDisks_Task"), 0);
+}
+
+TEST_F(ChangeTrackingResetTest, ADiskThatWasStillInUseIsResetAgain)
+{
+    answer(trackedVm("52 aa bb/12"));
+    for (int i = 0; i < 4; ++i) { // the tasks up to the removal of the first snapshot
+        answer(trackedVm("52 cc dd/1"));
+    }
+    answer(trackedVm("52 cc dd/1", true));
+    answer(trackedVm("52 cc dd/1"));
+    const Error finished = finishOverwrite();
+    EXPECT_TRUE(finished.ok()) << finished.toString();
+    EXPECT_EQ(count("ConsolidateVMDisks_Task"), 1);
+    EXPECT_EQ(count("ReconfigVM_Task"), 4);
+    EXPECT_EQ(count("CreateSnapshot_Task"), 4);
+}
+
+TEST_F(ChangeTrackingResetTest, TrackingThatGoesOnFromBeforeIsAnError)
+{
+    answer(trackedVm("52 aa bb/12"));
+    answer(trackedVm("52 aa bb/14"));
+    const Error finished = finishOverwrite();
+    EXPECT_EQ(finished.code(), ErrorCode::IoError);
+    EXPECT_NE(finished.message().find("CBT of '[ds] vm/vm.vmdk' was not reset"), std::string::npos)
+        << finished.message();
+}
+
 } // namespace
 } // namespace VSphereSoap

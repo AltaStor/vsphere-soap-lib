@@ -47,6 +47,7 @@ add_executable(vsphere_soap_tests
     test_vsphere_client.cpp
     test_soap_disk_params.cpp
     test_https_client.cpp
+    test_datastore_upload.cpp
     test_task_wait.cpp
 )
 

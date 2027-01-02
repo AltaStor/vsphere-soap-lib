@@ -216,4 +216,69 @@ Result<MoRef> waitForVimTask(VimSession& session, const MoRef& task, const TaskW
     }
 }
 
+Result<pugi::xml_document> retrieveVmProperty(VimSession& session, const MoRef& vm, const std::string& path,
+                                              bool mayBeGone)
+{
+    pugi::xml_document request = makeVimRequest("RetrievePropertiesEx", session.propertyCollector());
+    pugi::xml_node op = request.document_element();
+    pugi::xml_node specSet = op.append_child("specSet");
+    pugi::xml_node propSet = specSet.append_child("propSet");
+    propSet.append_child("type").text() = "VirtualMachine";
+    propSet.append_child("all").text() = "false";
+    propSet.append_child("pathSet").text() = path.c_str();
+    pugi::xml_node obj = specSet.append_child("objectSet").append_child("obj");
+    obj.append_attribute("type") = vm.type.c_str();
+    obj.text() = vm.value.c_str();
+    if (mayBeGone) {
+        specSet.append_child("reportMissingObjectsInResults").text() = "true";
+    }
+    op.append_child("options");
+    return session.call(op);
+}
+
+pugi::xml_node propertyValue(const pugi::xml_document& response, const std::string& path)
+{
+    const pugi::xml_node object = returnval(soapBodyContent(response)).child("objects");
+    for (pugi::xml_node prop = object.child("propSet"); prop; prop = prop.next_sibling("propSet")) {
+        if (path == prop.child("name").text().as_string()) {
+            return prop.child("val");
+        }
+    }
+    return {};
+}
+
+namespace {
+
+Error startAndAwaitDeletion(VimSession& session, const MoRef& vm)
+{
+    const pugi::xml_document request = makeVimRequest("Destroy_Task", vm);
+    auto started = session.call(request.document_element());
+    if (!started) {
+        return std::move(started).error();
+    }
+    const MoRef task = parseMoRef(soapBodyContent(started.value()).child("returnval"));
+    if (task.empty()) {
+        return Error(ErrorCode::InvalidFormat, "Destroy_Task response missing task MoRef");
+    }
+    if (auto ended = waitForVimTask(session, task); !ended) {
+        return std::move(ended).error();
+    }
+    return {};
+}
+
+} // namespace
+
+Result<bool> destroyVm(VimSession& session, const MoRef& vm)
+{
+    Error failed = startAndAwaitDeletion(session, vm);
+    if (failed.ok()) {
+        return true;
+    }
+    if (auto answer = retrieveVmProperty(session, vm, "name", true);
+        answer && !returnval(soapBodyContent(answer.value())).child("objects")) {
+        return false;
+    }
+    return failed;
+}
+
 } // namespace VSphereSoap::Detail
